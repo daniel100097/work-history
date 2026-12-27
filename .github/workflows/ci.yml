@@ -1,0 +1,60 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # The oldest supported distribution, because the binary needs the glibc it was built with or newer
+          - { arch: x86_64, os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - name: Package
+        env:
+          NAME: work-history-${{ matrix.arch }}
+        run: |
+          mkdir "$NAME"
+          cp target/release/work-history install.sh README.md LICENSE "$NAME"
+          # The licenses of everything linked into the binary, including SQLCipher, OpenSSL and libwebp
+          cargo metadata --locked --format-version 1 --filter-platform "${{ matrix.arch }}-unknown-linux-gnu" |
+            jq -r '.packages[] | select(.source) | .manifest_path | rtrimstr("/Cargo.toml")' |
+            while read -r dir; do
+              find "$dir" -type f -regextype egrep -iregex '.*/(licen[sc]e|copying|notice|patents)[^/]*' |
+                sort | while read -r file; do
+                  printf '\n===== %s\n\n' "${file#"$(dirname "$dir")/"}"
+                  cat "$file"
+                done
+            done > "$NAME/THIRD-PARTY-LICENSES"
+          tar czf "$NAME.tar.gz" "$NAME"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: work-history-${{ matrix.arch }}
+          path: work-history-${{ matrix.arch }}.tar.gz
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" ./*.tar.gz --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
