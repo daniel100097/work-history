@@ -3,7 +3,9 @@
 
 mod db;
 mod mcp;
+mod ocr;
 mod recorder;
+mod screencast;
 
 use anyhow::{Context, Result, ensure};
 use axum::extract::{Json, Request, State};
@@ -106,6 +108,14 @@ pub fn random_hex() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn data_dir() -> Result<PathBuf> {
+    Ok(std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(std::env::home_dir()?.join(".local/share")))
+        .context("No home directory")?
+        .join("work-history"))
+}
+
 fn open_browser(url: &str) {
     // In its own scope, or the browser would die with this service.
     let args = ["--user", "--scope", "--collect", "--quiet", "xdg-open", url];
@@ -118,20 +128,20 @@ fn open_browser(url: &str) {
 async fn main() -> Result<()> {
     let port: u16 = std::env::var("WORK_HISTORY_PORT").map_or(Ok(4774), |p| p.parse())?;
     let url = format!("http://127.0.0.1:{port}/");
-    match std::env::args().nth(1).as_deref() {
-        None => {}
-        Some("open") => {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["open"] => {
             open_browser(&url);
             return Ok(());
         }
-        Some(_) => anyhow::bail!("Usage: work-history [open]"),
+        // Used internally
+        ["ocr", langs] => return ocr::child(langs),
+        ["frame", node] => return screencast::child(node.parse()?),
+        _ => anyhow::bail!("Usage: work-history [open]"),
     }
 
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| Some(std::env::home_dir()?.join(".local/share")))
-        .context("No home directory")?
-        .join("work-history");
+    let data = data_dir()?;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -155,7 +165,7 @@ async fn main() -> Result<()> {
     let (runtime, a) = (tokio::runtime::Handle::current(), app.clone());
     std::thread::spawn(move || runtime.block_on(recorder::run(&a)));
     let a = app.clone();
-    std::thread::spawn(move || recorder::ocr_loop(&a));
+    std::thread::spawn(move || ocr::run(&a));
 
     // Every start is locked, and nothing is recorded until the password is entered.
     open_browser(&url);
@@ -359,6 +369,8 @@ async fn state(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {
 }
 
 async fn save_settings(State(app): State<Arc<App>>, Json(settings): Json<Settings>) -> Reply {
+    settings.validate()?;
+    ocr::check_languages(&settings.ocr_langs)?;
     app.with_db(|db| db.save_settings(&settings))
         .context("Locked")??;
     Ok(Json(json!({})))

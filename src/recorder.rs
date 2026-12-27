@@ -8,9 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{Read, Write, pipe};
+use std::io::{Read, pipe};
 use std::os::fd::AsFd;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 use wayland_client::protocol::{wl_output, wl_registry, wl_seat};
 use wayland_client::{Connection as Wayland, Dispatch, Proxy as _, QueueHandle, delegate_noop};
@@ -257,25 +256,36 @@ async fn kwin_capture(bus: &Bus, screens: &[String]) -> Result<Vec<Image>> {
         let (width, height, stride) =
             (field("width")?, field("height")?, field("stride")? as usize);
         // QImage::Format, all 32 bits per pixel
-        let [r, g, b] = match field("format")? {
+        let order = match field("format")? {
             4..=6 => [2, 1, 0],   // (A)RGB32, little endian
             16..=18 => [0, 1, 2], // RGB(A/X)8888
             f => bail!("KWin sent an unknown pixel format {f}"),
         };
-        let row = width as usize * 4;
-        ensure!(
-            row > 0 && stride >= row && data.len() >= stride * height as usize,
-            "KWin sent a truncated image"
-        );
-        let rgb = data
-            .chunks_exact(stride)
-            .take(height as usize)
-            .flat_map(|line| line[..row].as_chunks::<4>().0)
-            .flat_map(|p| [p[r], p[g], p[b]])
-            .collect();
+        let rgb = rgb(&data, width, height, stride, order)?;
         images.push(Image { width, height, rgb });
     }
     Ok(images)
+}
+
+/// Drops the padding and the fourth channel. `order` says where red, green and blue are.
+pub fn rgb(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    order: [usize; 3],
+) -> Result<Vec<u8>> {
+    let (row, height) = (width as usize * 4, height as usize);
+    ensure!(
+        row > 0 && stride >= row && data.len() >= stride * height,
+        "The desktop sent a truncated image"
+    );
+    Ok(data
+        .chunks_exact(stride)
+        .take(height)
+        .flat_map(|line| line[..row].as_chunks::<4>().0)
+        .flat_map(|p| order.map(|i| p[i]))
+        .collect())
 }
 
 async fn mutter_idle_ms(bus: &Bus) -> Result<u64> {
@@ -320,84 +330,18 @@ async fn mutter_frames(bus: &Bus, session: &Proxy<'_>, screens: &[String]) -> Re
             .context("GNOME started no PipeWire stream")?
             .body()
             .deserialize()?;
-        images.push(pipewire_frame(node).await?);
+        let (width, height, rgb) = crate::screencast::frame(node).await?;
+        images.push(Image { width, height, rgb });
     }
     Ok(images)
 }
 
-/// Grabs one frame with GStreamer, which GNOME Shell already needs for its own screen recorder.
-async fn pipewire_frame(node: u32) -> Result<Image> {
-    let pipeline = format!(
-        "pipewiresrc path={node} num-buffers=1 ! videoconvert ! video/x-raw,format=RGB \
-         ! pngenc compression-level=1 ! fdsink fd=1"
-    );
-    let output = tokio::process::Command::new("gst-launch-1.0")
-        .arg("-q")
-        .args(pipeline.split_whitespace())
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(Duration::from_secs(15), output)
-        .await
-        .context("Timed out waiting for a frame from PipeWire")?
-        .context("Cannot run gst-launch-1.0, is GStreamer installed?")?;
-    ensure!(
-        output.status.success(),
-        "GStreamer: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-
-    let mut png = png::Decoder::new(std::io::Cursor::new(output.stdout)).read_info()?;
-    let mut rgb = vec![0; png.output_buffer_size().context("PNG too large")?];
-    let info = png.next_frame(&mut rgb)?;
-    Ok(Image {
-        width: info.width,
-        height: info.height,
-        rgb,
-    })
-}
-
-// ---- Text recognition ----
-
-/// Works through screenshots without text, including those left over from an earlier run.
-pub fn ocr_loop(app: &App) {
-    loop {
-        let wait = match ocr_next(app) {
-            Ok(true) => 0,
-            Ok(false) => 2,
-            Err(e) => {
-                app.report("ocr", Some(e));
-                30
-            }
-        };
-        std::thread::sleep(Duration::from_secs(wait));
-    }
-}
-
-fn ocr_next(app: &App) -> Result<bool> {
-    let job = app
-        .with_db(|db| Ok((db.next_without_text()?, db.settings()?.ocr_langs)))
-        .transpose()?;
-    let Some((Some((id, image)), langs)) = job else {
-        return Ok(false);
-    };
-    let mut tesseract = Command::new("tesseract")
-        .args(["stdin", "stdout", "-l", &langs])
-        .env("OMP_THREAD_LIMIT", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("Cannot run tesseract, screenshots stay unsearchable until it is installed")?;
-    let written = tesseract.stdin.take().unwrap().write_all(&image);
-    let output = tesseract.wait_with_output()?;
-    ensure!(
-        output.status.success(),
-        "tesseract: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    written?;
-    app.with_db(|db| db.set_text(id, String::from_utf8_lossy(&output.stdout).trim()))
-        .transpose()?;
-    app.report("ocr", None);
-    Ok(true)
+#[test]
+fn rgb_drops_padding_and_reorders() {
+    let bgrx = [
+        3, 2, 1, 0, 6, 5, 4, 0, 99, 99, 99, 99, 9, 8, 7, 0, 12, 11, 10, 0, 99, 99, 99, 99,
+    ];
+    let expected: Vec<u8> = (1..=12).collect();
+    assert_eq!(rgb(&bgrx, 2, 2, 12, [2, 1, 0]).unwrap(), expected);
+    assert!(rgb(&bgrx, 2, 3, 12, [2, 1, 0]).is_err());
 }

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Work History">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#0ea5e9"/>
+    </linearGradient>
+  </defs>
+  <!-- A screen with its stand -->
+  <path d="M52 98h24l3 14H49z" fill="#4f46e5"/>
+  <rect x="38" y="110" width="52" height="8" rx="4" fill="url(#g)"/>
+  <rect x="8" y="12" width="112" height="88" rx="14" fill="url(#g)"/>
+  <rect x="17" y="21" width="94" height="70" rx="7" fill="#0f172a"/>
+  <!-- A clock running backwards: history -->
+  <g fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M44.300 45.600A23 23 0 1 1 42.200 63.800"/>
+    <path d="M43 33.500v13h13"/>
+  </g>
+  <!-- A keyhole in the middle: encrypted -->
+  <circle cx="64" cy="53" r="6.500" fill="#38bdf8"/>
+  <path d="M61.500 55h5l3 14h-11z" fill="#38bdf8" stroke="#38bdf8" stroke-width="2" stroke-linejoin="round"/>
+</svg>

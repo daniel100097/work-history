@@ -1,0 +1,5 @@
+# Read by the build script of tesseract-rs, which compiles Tesseract and embeds the language data.
+[env]
+TESSERACT_RS_CACHE_DIR = { value = "target/tesseract", relative = true }
+TESSERACT_RS_TESSDATA_VARIANT = "fast"
+TESSERACT_RS_TESSDATA_LANGUAGES = "eng,deu,fra,spa,ita,por,nld,pol"

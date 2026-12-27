@@ -51,7 +51,7 @@ impl Settings {
             (0..=36500).contains(&self.keep_days),
             "Days to keep must be 0 to 36500"
         );
-        // Reaches tesseract's command line, so it must not look like an option.
+        // Becomes a file name, so it must not lead out of the directory.
         ensure!(
             self.ocr_langs
                 .starts_with(|c: char| c.is_ascii_alphabetic())

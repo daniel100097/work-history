@@ -4,12 +4,6 @@
 set -eu
 cd "$(dirname "$0")"
 
-command -v tesseract >/dev/null || echo "Warning: tesseract is missing, screenshots will not be searchable"
-case "${XDG_CURRENT_DESKTOP:-}" in *GNOME*)
-    gst-inspect-1.0 --exists pipewiresrc && gst-inspect-1.0 --exists pngenc ||
-        echo "Warning: GStreamer tools or plugins are missing, see README.md" ;;
-esac
-
 built=work-history
 if [ ! -f "$built" ]; then
     cargo build --release --locked

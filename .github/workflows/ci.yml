@@ -19,6 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends libpipewire-0.3-dev libclang-dev
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
@@ -27,12 +28,13 @@ jobs:
           NAME: work-history-${{ matrix.arch }}
         run: |
           mkdir "$NAME"
-          cp target/release/work-history install.sh README.md LICENSE "$NAME"
-          # The licenses of everything linked into the binary, including SQLCipher, OpenSSL and libwebp
+          cp -r target/release/work-history install.sh README.md assets LICENSE "$NAME"
+          # The licenses of everything linked into the binary, including SQLCipher, OpenSSL and Tesseract
           cargo metadata --locked --format-version 1 --filter-platform "${{ matrix.arch }}-unknown-linux-gnu" |
             jq -r '.packages[] | select(.source) | .manifest_path | rtrimstr("/Cargo.toml")' |
+            cat - <(ls -d target/tesseract/build/*/third_party/*/) |
             while read -r dir; do
-              find "$dir" -type f -regextype egrep -iregex '.*/(licen[sc]e|copying|notice|patents)[^/]*' |
+              find "$dir" -type f -regextype egrep -iregex '.*/(leptonica-license|licen[sc]e|copying|notice|patents)[^/]*' |
                 sort | while read -r file; do
                   printf '\n===== %s\n\n' "${file#"$(dirname "$dir")/"}"
                   cat "$file"
