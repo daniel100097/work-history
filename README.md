@@ -10,7 +10,7 @@ Records what you do on your computer, encrypted, and lets an AI agent search it 
 - Reads the text in the screenshots with a built-in Tesseract, so they can be searched.
 - Stores everything in one SQLCipher (AES-256) database, `~/.local/share/work-history/history.db`.
 - Runs on Wayland with KDE Plasma 6 and GNOME 46 or newer. Tested on GNOME 48 and 51. On KDE the screenshot itself has
-  only been tested against a stand-in for KWin so far, so check that the count on the page goes up.
+  only been tested against a stand-in for KWin so far, so check that the count in the window goes up.
 
 ## Install
 
@@ -18,21 +18,41 @@ Records what you do on your computer, encrypted, and lets an AI agent search it 
     ./work-history-$(uname -m)/install.sh
 
 Everything is in the one program, there are no packages to install. It runs on x86_64 and aarch64 with glibc 2.39 or
-newer, as in Ubuntu 24.04, Debian 13 and Fedora 40. (It uses the PipeWire library that KDE and GNOME bring along.)
+newer, as in Ubuntu 24.04, Debian 13 and Fedora 40. (It uses the PipeWire, Wayland and xkbcommon libraries and the
+graphics driver that KDE and GNOME bring along.)
 
-This installs a user service and an application menu entry. Then set a password at <http://127.0.0.1:4774/>.
+This installs a user service and an application menu entry. Then a window opens in which you set a password.
 
-**After every login the page opens again and nothing is recorded until you enter the password.** The key exists only
+**After every login the window opens again and nothing is recorded until you enter the password.** The key exists only
 in memory. If you forget the password, the data is lost.
+
+You can close the window, the recording goes on. The icon in the system tray brings it back and shows the state: grey
+while locked, with an orange dot while agents have access. Its menu can also lock and switch off that access. On GNOME
+the tray needs the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/), which
+Ubuntu already has. Without it, open Work History from the application menu.
 
 Text recognition starts with English. Also included are German, French, Spanish, Italian, Portuguese, Dutch and Polish:
 enter for example `eng+deu` in the settings. For other languages, put their
 [`.traineddata` file](https://github.com/tesseract-ocr/tessdata_fast) into `~/.local/share/work-history/tessdata`.
 
+## Look through it
+
+After you have entered the password, the tab "History" in the window shows all screenshots, newest first. Search for words
+that were on the screen, pick a day, and click a screenshot to see it large, with its text to copy. The arrow keys go to
+the next one, Escape goes back. While you look at the history nothing is recorded, or every search would find itself.
+
+## Updates
+
+Once a day the program asks GitHub whether there is a new version, and shows it in the window and in the tray menu. It
+installs one only when you click "Update and restart", because after that it needs your password again. The download is
+checked against the SHA-256 sum that GitHub states for it. You can switch the question to GitHub off in the window.
+
+Version 0.1.0 cannot do this yet. Install the new version over it with the two commands above; your history stays.
+
 ## Let an agent in
 
-Enter the password on the page together with a number of minutes. Access ends by itself after that time, and also when
-you switch it off, lock, or restart. The page shows the command to add the server to Claude Code. Other clients need
+Enter the password in the window together with a number of minutes. Access ends by itself after that time, and also when
+you switch it off, lock, or restart. The window shows the command to add the server to Claude Code. Other clients need
 the URL `http://127.0.0.1:4774/mcp` (Streamable HTTP) and the header `Authorization: Bearer <token>`. The token stays
 the same until you change it.
 
@@ -52,17 +72,22 @@ Whatever the agent reads goes to the company that runs its model.
 - Screenshots contain whatever is visible, including passwords shown in clear text. "Stop recording and lock" pauses.
 - The encryption protects the file, for example in backups or on a stolen disk. It does not protect against programs
   running as your user while it is unlocked.
-- `WORK_HISTORY_PORT` changes the port. Set it for the service and for the menu entry.
+- `WORK_HISTORY_PORT` changes the port for agents. Set it with `systemctl --user edit work-history`, so that updates
+  keep it: `[Service]` and below it `Environment=WORK_HISTORY_PORT=5000`.
 - Logs: `journalctl --user -u work-history`
 
 ## Build it yourself
 
 Clone the repository and run `./install.sh` there. That needs a Rust toolchain, a C++ compiler, CMake, `make`, `perl`,
-`pkg-config`, libclang and the PipeWire headers (`libpipewire-0.3-dev`, `pipewire-devel`). The first build downloads the
-source code of Tesseract.
+`pkg-config`, libclang and the headers of PipeWire, xkbcommon and fontconfig (`libpipewire-0.3-dev libxkbcommon-dev
+libfontconfig-dev`, or `pipewire-devel libxkbcommon-devel fontconfig-devel`). The first build downloads the source code of
+Tesseract.
+
+To release a version, raise it in `Cargo.toml` and push a tag with the same number, such as `v0.2.0`.
 
 ## Uninstall
 
     systemctl --user disable --now work-history
     rm ~/.local/bin/work-history ~/.config/systemd/user/work-history.service ~/.local/share/applications/work-history.desktop
+    rm ~/.local/share/icons/hicolor/scalable/apps/work-history.svg
     rm -r ~/.local/share/work-history   # deletes the recorded history

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs work-history for the current user, and builds it first if there is no binary next to this script.
-# Run it again to update.
+# Run it again to update. An update from within the program runs it too.
 set -eu
 cd "$(dirname "$0")"
 
@@ -10,9 +10,13 @@ if [ ! -f "$built" ]; then
     built=target/release/work-history
 fi
 bin="$HOME/.local/bin/work-history"
-apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+apps="$data/applications"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-install -Dm755 "$built" "$bin"
+# Renamed into place, so that a full disk does not leave half a program
+install -Dm755 "$built" "$bin.new"
+mv "$bin.new" "$bin"
+install -Dm644 assets/logo.svg "$data/icons/hicolor/scalable/apps/work-history.svg"
 mkdir -p "$apps" "$units"
 
 # KWin hands out screenshots only to a program whose .desktop file asks for that interface.
@@ -22,7 +26,7 @@ Type=Application
 Name=Work History
 Comment=Unlock the work history and let agents read it
 Exec="$bin" open
-Icon=document-open-recent
+Icon=work-history
 Categories=Utility;
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
 EOF
@@ -48,4 +52,4 @@ EOF
 systemctl --user daemon-reload
 systemctl --user enable work-history
 systemctl --user restart work-history
-echo "Installed. Set your password at http://127.0.0.1:4774/"
+echo "Installed. Work History opens and asks for a password."

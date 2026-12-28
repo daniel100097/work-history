@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, pipe};
 use std::os::fd::AsFd;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 use wayland_client::protocol::{wl_output, wl_registry, wl_seat};
 use wayland_client::{Connection as Wayland, Dispatch, Proxy as _, QueueHandle, delegate_noop};
@@ -77,6 +78,7 @@ async fn record(app: &App) -> Result<()> {
 
     let mut last_input = 0;
     let mut last_shot = 0;
+    let mut last_viewing = 0;
     let mut last_hash = HashMap::new();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -94,7 +96,11 @@ async fn record(app: &App) -> Result<()> {
             last_input = input;
             app.with_db(|db| db.touch_activity(input)).transpose()?;
         }
-        if last_input <= last_shot || now() - last_shot < settings.interval_secs {
+        // Looking through the history is input too, but not something to record.
+        if app.viewing_until.load(Relaxed) > now() {
+            last_viewing = now();
+        }
+        if last_input <= last_shot.max(last_viewing) || now() - last_shot < settings.interval_secs {
             continue;
         }
         if !screen_locked(&bus, desktop).await {

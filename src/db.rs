@@ -65,6 +65,26 @@ impl Settings {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Stats {
+    pub screenshots: i64,
+    /// Local time
+    pub last_screenshot: Option<String>,
+    pub waiting_for_ocr: i64,
+    pub bytes: i64,
+}
+
+/// A search result
+#[derive(Serialize, Deserialize)]
+pub struct Shot {
+    pub id: i64,
+    /// Local time
+    pub time: String,
+    pub screen: String,
+    /// An excerpt, or `None` while the text is not recognised yet
+    pub text: Option<String>,
+}
+
 pub struct Db(Connection);
 
 /// A zero-byte file is a creation that never finished, not a database.
@@ -185,7 +205,7 @@ impl Db {
         Ok(tx.commit()?)
     }
 
-    pub fn stats(&self) -> Result<Value> {
+    pub fn stats(&self) -> Result<Stats> {
         Ok(self.0.query_row(
             "SELECT count(*), datetime(max(ts), 'unixepoch', 'localtime'),
                     (SELECT count(*) FROM shots WHERE ocr_done = 0),
@@ -193,12 +213,12 @@ impl Db {
              FROM shots",
             [],
             |r| {
-                Ok(json!({
-                    "screenshots": r.get::<_, i64>(0)?,
-                    "last_screenshot": r.get::<_, Option<String>>(1)?,
-                    "waiting_for_ocr": r.get::<_, i64>(2)?,
-                    "bytes": r.get::<_, i64>(3)?,
-                }))
+                Ok(Stats {
+                    screenshots: r.get(0)?,
+                    last_screenshot: r.get(1)?,
+                    waiting_for_ocr: r.get(2)?,
+                    bytes: r.get(3)?,
+                })
             },
         )?)
     }
@@ -253,7 +273,7 @@ impl Db {
         to: Option<&str>,
         limit: u32,
         offset: u32,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<Vec<Shot>> {
         let (from, to) = self.range(from, to)?;
         // Quoting each word keeps FTS5 from reading user text as query syntax.
         let words: Vec<_> = query
@@ -262,12 +282,12 @@ impl Db {
             .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
             .collect();
         let row = |r: &Row| {
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "time": r.get::<_, String>(1)?,
-                "screen": r.get::<_, String>(2)?,
-                "text": r.get::<_, Option<String>>(3)?,
-            }))
+            Ok(Shot {
+                id: r.get(0)?,
+                time: r.get(1)?,
+                screen: r.get(2)?,
+                text: r.get(3)?,
+            })
         };
         if words.is_empty() {
             self.rows(
@@ -304,12 +324,12 @@ impl Db {
             .with_context(|| format!("There is no screenshot {id}"))
     }
 
-    fn rows(
+    fn rows<T>(
         &self,
         sql: &str,
         params: impl rusqlite::Params,
-        f: impl FnMut(&Row) -> rusqlite::Result<Value>,
-    ) -> Result<Vec<Value>> {
+        f: impl FnMut(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
         Ok(self
             .0
             .prepare(sql)?
