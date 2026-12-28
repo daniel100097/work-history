@@ -78,7 +78,7 @@ async fn record(app: &App) -> Result<()> {
 
     let mut last_input = 0;
     let mut last_shot = 0;
-    let mut last_viewing = 0;
+    let mut last_unwanted = 0;
     let mut last_hash = HashMap::new();
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -92,15 +92,22 @@ async fn record(app: &App) -> Result<()> {
             last_hash.clear(); // locked
             continue;
         };
+        // A pause leaves no trace, not even that there was input.
+        if app.paused.load(Relaxed) {
+            last_input = now();
+            last_unwanted = last_input;
+            continue;
+        }
         if input > last_input {
             last_input = input;
             app.with_db(|db| db.touch_activity(input)).transpose()?;
         }
         // Looking through the history is input too, but not something to record.
         if app.viewing_until.load(Relaxed) > now() {
-            last_viewing = now();
+            last_unwanted = now();
         }
-        if last_input <= last_shot.max(last_viewing) || now() - last_shot < settings.interval_secs {
+        if last_input <= last_shot.max(last_unwanted) || now() - last_shot < settings.interval_secs
+        {
             continue;
         }
         if !screen_locked(&bus, desktop).await {
@@ -114,6 +121,10 @@ async fn record(app: &App) -> Result<()> {
                 Desktop::Kde => kwin_capture(&bus, &names).await?,
                 Desktop::Gnome => mutter_capture(&bus, &names).await?,
             };
+            // That took a moment, so these may show what the pause was meant for.
+            if app.paused.load(Relaxed) {
+                continue;
+            }
             for (name, image) in names.iter().zip(images) {
                 // ponytail: exact match only, so a ticking panel clock stores a new copy.
                 // Compare with a tolerance if idle second screens take up too much space.

@@ -27,9 +27,14 @@ This installs a user service and an application menu entry. Then a window opens 
 in memory. If you forget the password, the data is lost.
 
 You can close the window, the recording goes on. The icon in the system tray brings it back and shows the state: grey
-while locked, with an orange dot while agents have access. Its menu can also lock and switch off that access. On GNOME
-the tray needs the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/), which
-Ubuntu already has. Without it, open Work History from the application menu.
+while locked, grey with a pause sign while paused, with an orange dot while agents have access. Its menu can also pause,
+lock and switch off that access. On GNOME the tray needs the
+[AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/), which Ubuntu already has.
+Without it, open Work History from the application menu.
+
+"Pause recording", in the window and in the tray menu, stops the recording until you click "Resume recording", which needs
+no password. The history stays unlocked, so agents keep the access they have. "Stop recording and lock" also forgets the
+key and ends the access.
 
 Text recognition starts with English. Also included are German, French, Spanish, Italian, Portuguese, Dutch and Polish:
 enter for example `eng+deu` in the settings. For other languages, put their
@@ -69,7 +74,8 @@ Whatever the agent reads goes to the company that runs its model.
 ## Good to know
 
 - GNOME shows its screen sharing symbol for a few seconds with every screenshot. Clicking it stops only that one.
-- Screenshots contain whatever is visible, including passwords shown in clear text. "Stop recording and lock" pauses.
+- Screenshots contain whatever is visible, including passwords shown in clear text. Pause before
+  you open something that should not be recorded.
 - The encryption protects the file, for example in backups or on a stolen disk. It does not protect against programs
   running as your user while it is unlocked.
 - `WORK_HISTORY_PORT` changes the port for agents. Set it with `systemctl --user edit work-history`, so that updates

@@ -18,20 +18,34 @@ struct Icon {
 
 #[derive(Clone, PartialEq)]
 struct Shown {
-    recording: bool,
-    problem: bool,
+    recording: Recording,
     /// Minutes that are left
     agents: i64,
     update: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Recording {
+    Locked,
+    Paused,
+    Problem,
+    Running,
+}
+
 impl Shown {
     fn now(app: &App) -> Self {
-        let recording = app.with_db(|_| Ok(())).is_some();
+        let recording = if app.with_db(|_| Ok(())).is_none() {
+            Recording::Locked
+        } else if app.paused.load(Relaxed) {
+            Recording::Paused
+        } else if app.problems.lock().unwrap().contains_key("recorder") {
+            Recording::Problem
+        } else {
+            Recording::Running
+        };
         let seconds = app.mcp_until.load(Relaxed) - now();
         Shown {
             recording,
-            problem: recording && app.problems.lock().unwrap().contains_key("recorder"),
             agents: (seconds.max(0) + 59) / 60,
             update: match app.updates.status() {
                 update::Status::Available(version) => Some(version),
@@ -41,10 +55,11 @@ impl Shown {
     }
 
     fn text(&self) -> String {
-        let recording = match (self.recording, self.problem) {
-            (false, _) => "Locked, nothing is being recorded",
-            (true, false) => "Recording",
-            (true, true) => "Recording has a problem",
+        let recording = match self.recording {
+            Recording::Locked => "Locked, nothing is being recorded",
+            Recording::Paused => "Recording is paused",
+            Recording::Problem => "Recording has a problem",
+            Recording::Running => "Recording",
         };
         match self.agents {
             0 => recording.into(),
@@ -102,7 +117,7 @@ impl Tray for Icon {
         show_window(token);
     }
 
-    // Everything here only takes access away, so it needs no password.
+    // Nothing here gives access to the history, so it needs no password.
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let item = |label: String, action: fn(&App, Option<String>)| {
             MenuItem::from(StandardItem {
@@ -131,21 +146,33 @@ impl Tray for Icon {
                 app.mcp_off()
             }));
         }
-        if self.shown.recording {
-            menu.push(item("Stop recording and lock".into(), |app, _| app.lock()));
+        match self.shown.recording {
+            Recording::Locked => return menu,
+            Recording::Paused => {
+                menu.push(item("Resume recording".into(), |app, _| app.pause(false)))
+            }
+            _ => menu.push(item("Pause recording".into(), |app, _| app.pause(true))),
         }
+        menu.push(item("Stop recording and lock".into(), |app, _| app.lock()));
         menu
     }
 }
 
-/// The logo, grey while locked and with an orange dot while agents have access.
-fn draw(size: u32, recording: bool, agents: bool) -> ksni::Icon {
+/// The logo, grey while nothing is recorded, with a pause sign on its screen during a pause, and
+/// with an orange dot while agents have access.
+fn draw(size: u32, recording: Recording, agents: bool) -> ksni::Icon {
+    let pause = r##"<rect x="17" y="21" width="94" height="70" rx="7" fill="#0f172a"/>
+        <path d="M42 32h16v48H42zM70 32h16v48H70z" fill="#fff"/>"##;
     let dot =
         r##"<circle cx="100" cy="100" r="26" fill="#f97316" stroke="#fff" stroke-width="6"/>"##;
-    let svg = match agents {
-        true => LOGO.replace("</svg>", &format!("{dot}</svg>")),
-        false => LOGO.into(),
-    };
+    let mut svg = LOGO.replace("</svg>", "");
+    if recording == Recording::Paused {
+        svg += pause;
+    }
+    if agents {
+        svg += dot;
+    }
+    svg += "</svg>";
     let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).expect("the logo is valid");
     let mut image = tiny_skia::Pixmap::new(size, size).unwrap();
     let scale = size as f32 / tree.size().width();
@@ -157,7 +184,7 @@ fn draw(size: u32, recording: bool, agents: bool) -> ksni::Icon {
     let argb = image.pixels().iter().flat_map(|pixel| {
         let c = pixel.demultiply();
         let (r, g, b, a) = (c.red(), c.green(), c.blue(), c.alpha());
-        if recording {
+        if matches!(recording, Recording::Running | Recording::Problem) {
             return [a, r, g, b];
         }
         let grey = ((r as u32 * 3 + g as u32 * 6 + b as u32) / 10) as u8;
@@ -176,13 +203,20 @@ fn icon_shows_the_state() {
         let i = (y * icon.width as usize + x) * 4;
         <[u8; 4]>::try_from(&icon.data[i..i + 4]).unwrap()
     };
-    let [recording, locked, agents] =
-        [(true, false), (false, false), (true, true)].map(|(r, a)| draw(44, r, a));
+    let recording = draw(44, Recording::Running, false);
+    let locked = draw(44, Recording::Locked, false);
+    let paused = draw(44, Recording::Paused, false);
+    let agents = draw(44, Recording::Running, true);
     // The frame of the screen
     let [a, r, _, b] = pixel(&recording, 22, 5);
     assert!(a == 255 && b > r);
-    let [a, r, g, b] = pixel(&locked, 22, 5);
-    assert!(a == 255 && r == g && g == b);
+    for grey in [&locked, &paused] {
+        let [a, r, g, b] = pixel(grey, 22, 5);
+        assert!(a == 255 && r == g && g == b);
+    }
+    // The left bar of the pause sign
+    assert_eq!(pixel(&paused, 17, 14), [255; 4]);
+    assert_ne!(pixel(&locked, 17, 14), [255; 4]);
     assert_eq!(pixel(&agents, 34, 34), [255, 0xf9, 0x73, 0x16]);
     assert_eq!(pixel(&recording, 0, 0)[0], 0);
 }

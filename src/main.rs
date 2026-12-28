@@ -25,7 +25,7 @@ use rmcp::transport::streamable_http_server::{
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,8 @@ pub struct App {
     // ponytail: one connection behind one lock, plenty for a single user. Add a read-only
     // connection if searches ever hold up recording.
     db: Mutex<Option<Db>>,
+    /// Nothing is recorded, but the history stays unlocked.
+    paused: AtomicBool,
     /// Unix time, so that time spent suspended counts too.
     mcp_until: AtomicI64,
     /// The user looks at old screenshots until then. Without this, they would be recorded again
@@ -51,6 +53,7 @@ impl App {
             port,
             data,
             db: Mutex::default(),
+            paused: AtomicBool::default(),
             mcp_until: AtomicI64::default(),
             viewing_until: AtomicI64::default(),
             problems: Mutex::default(),
@@ -84,7 +87,18 @@ impl App {
     /// Forgets the key, which also stops the recording.
     pub fn lock(&self) {
         self.mcp_off();
-        *self.db.lock().unwrap() = None;
+        let mut db = self.db.lock().unwrap();
+        *db = None;
+        // Entering the password starts the recording.
+        self.paused.store(false, Relaxed);
+    }
+
+    /// Does nothing while locked.
+    pub fn pause(&self, on: bool) {
+        self.with_db(|_| {
+            self.paused.store(on, Relaxed);
+            Ok(())
+        });
     }
 
     /// Shows a problem in the window and log until the same part reports `None`.

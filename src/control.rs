@@ -37,6 +37,8 @@ pub enum Request {
     },
     SaveSettings(Settings),
     McpOff,
+    /// `false` resumes
+    Pause(bool),
     Lock,
     CheckForUpdate,
     CheckAutomatically(bool),
@@ -58,6 +60,7 @@ pub enum Request {
 pub struct State {
     pub initialized: bool,
     pub unlocked: bool,
+    pub paused: bool,
     /// Only for a window in which the password was entered.
     pub details: Option<Details>,
     pub update: update::Status,
@@ -192,6 +195,8 @@ fn handle(app: &Arc<App>, request: Request, signed_in_until: &mut i64) -> Result
         }
         // Taking access away needs no password.
         Request::McpOff => app.mcp_off(),
+        // Neither does this, resuming only continues what the password has started.
+        Request::Pause(on) => app.pause(on),
         Request::Lock => {
             app.lock();
             *signed_in_until = 0;
@@ -232,6 +237,7 @@ fn state(app: &App, signed_in: bool) -> Result<State> {
     Ok(State {
         initialized: db::exists(&app.db_path()),
         unlocked: app.db.lock().unwrap().is_some(),
+        paused: app.paused.load(Relaxed),
         details: details.flatten().transpose()?,
         update: app.updates.status(),
         check_automatically: update::is_automatic(app),
@@ -329,8 +335,17 @@ fn password_counts_for_one_window_only() {
     assert!((290..=300).contains(&state.details.unwrap().mcp_seconds_left));
     assert!(agents_get_in());
 
+    // A pause takes nothing away from agents, and signing in does not end it.
+    let paused = |request| window().call(&request).unwrap().unwrap().paused;
+    assert!(paused(Request::Pause(true)) && agents_get_in());
+    assert!(paused(unlock(password, 0)));
+    assert!(!paused(Request::Pause(false)));
+    assert!(paused(Request::Pause(true)));
+
     let state = second.call(&Request::Lock).unwrap().unwrap();
     assert!(!state.unlocked && state.details.is_none() && !agents_get_in());
+    // The password always starts the recording.
+    assert!(!state.paused && !paused(Request::Pause(true)));
     assert!(app.with_db(|_| Ok(())).is_none());
     assert!(second.shots(String::new(), None, 0).is_err() && first.shot(1).is_err());
     std::fs::remove_dir_all(data).unwrap();

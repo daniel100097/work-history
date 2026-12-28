@@ -328,6 +328,13 @@ impl View {
             .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
     }
 
+    fn pause_button(&self, state: &State, cx: &mut Context<Self>) -> Button {
+        match state.paused {
+            true => self.button("resume", "Resume recording", || Request::Pause(false), cx),
+            false => self.button("pause", "Pause recording", || Request::Pause(true), cx),
+        }
+    }
+
     fn password_section(&self, state: &State, cx: &mut Context<Self>) -> Div {
         let password = field(
             "Password",
@@ -368,6 +375,7 @@ impl View {
                 "Enter the password to change the time that is left.",
                 "Allow access",
             ),
+            None if state.paused => ("Sign in".into(), "Recording is paused.", "Sign in"),
             None if state.unlocked => ("Sign in".into(), "Recording is running.", "Sign in"),
             None => (
                 "Locked, nothing is being recorded".into(),
@@ -395,11 +403,15 @@ impl View {
                     )
                     .when(minutes_left.is_some_and(|m| m > 0), |row| {
                         row.child(self.button("mcp-off", "Switch off now", || Request::McpOff, cx))
+                    })
+                    // Signed in, it is in the section about the recording.
+                    .when(minutes_left.is_none() && state.unlocked, |row| {
+                        row.child(self.pause_button(state, cx))
                     }),
             )
     }
 
-    fn recording_section(&self, details: &Details, cx: &mut Context<Self>) -> Div {
+    fn recording_section(&self, state: &State, details: &Details, cx: &mut Context<Self>) -> Div {
         let stats = &details.stats;
         let mut text = format!(
             "{} screenshot{}. Last one: {}.",
@@ -411,6 +423,7 @@ impl View {
             text += &format!(" {} waiting for text recognition.", stats.waiting_for_ocr);
         }
         let title = match details.problems.contains_key("recorder") {
+            _ if state.paused => "Recording is paused",
             true => "Recording has a problem",
             false => "Recording",
         };
@@ -421,12 +434,16 @@ impl View {
                     .text_color(cx.theme().danger)
                     .child(format!("{part}: {problem}"))
             }))
-            .child(h_flex().child(self.button(
-                "lock",
-                "Stop recording and lock",
-                || Request::Lock,
-                cx,
-            )))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        self.pause_button(state, cx)
+                            .when(state.paused, |button| button.primary()),
+                    )
+                    .child(self.button("lock", "Stop recording and lock", || Request::Lock, cx)),
+            )
     }
 
     fn storage_section(&self, details: &Details, cx: &mut Context<Self>) -> Div {
@@ -605,7 +622,7 @@ impl Render for View {
             };
             page = page
                 .children(first)
-                .children(self.details().map(|d| self.recording_section(d, cx)))
+                .children(self.details().map(|d| self.recording_section(state, d, cx)))
                 .children(self.details().map(|d| self.storage_section(d, cx)))
                 .child(self.password_section(state, cx))
                 .children(self.details().map(|d| self.connect_section(d, cx)))
