@@ -402,10 +402,9 @@ impl View {
     fn recording_section(&self, details: &Details, cx: &mut Context<Self>) -> Div {
         let stats = &details.stats;
         let mut text = format!(
-            "{} screenshot{}, {:.1} MB. Last one: {}.",
+            "{} screenshot{}. Last one: {}.",
             stats.screenshots,
             if stats.screenshots == 1 { "" } else { "s" },
-            stats.bytes as f64 / 1e6,
             stats.last_screenshot.as_deref().unwrap_or("none yet"),
         );
         if stats.waiting_for_ocr > 0 {
@@ -428,6 +427,36 @@ impl View {
                 || Request::Lock,
                 cx,
             )))
+    }
+
+    fn storage_section(&self, details: &Details, cx: &mut Context<Self>) -> Div {
+        let stats = &details.stats;
+        let mut growth = String::new();
+        // The first day is not over yet, so it says little.
+        if stats.days > 1 {
+            let per_day = (stats.bytes - stats.unused_bytes) / stats.days;
+            growth = format!("About {} for each day of work. ", megabytes(per_day));
+        }
+        if let Some(free) = details.free_bytes {
+            growth += &format!("{} are free on this disk.", megabytes(free as i64));
+        }
+        let limit = match details.settings.keep_days {
+            0 => {
+                "Nothing gets deleted. You can change that below with \"Delete after days\".".into()
+            }
+            1 => "Screenshots are deleted after 1 day.".into(),
+            days => format!("Screenshots are deleted after {days} days."),
+        };
+        section(format!("{} of storage used", megabytes(stats.bytes)), cx)
+            .when(stats.unused_bytes > 1_000_000, |section| {
+                let unused = megabytes(stats.unused_bytes);
+                section.child(dim(
+                    format!("{unused} of that is empty, left by deleted screenshots. New ones fill it first."),
+                    cx,
+                ))
+            })
+            .child(dim(growth, cx))
+            .child(dim(limit, cx))
     }
 
     fn connect_section(&self, details: &Details, cx: &mut Context<Self>) -> Div {
@@ -577,6 +606,7 @@ impl Render for View {
             page = page
                 .children(first)
                 .children(self.details().map(|d| self.recording_section(d, cx)))
+                .children(self.details().map(|d| self.storage_section(d, cx)))
                 .child(self.password_section(state, cx))
                 .children(self.details().map(|d| self.connect_section(d, cx)))
                 .children(self.details().map(|_| self.settings_section(cx)))
@@ -625,6 +655,14 @@ impl Render for View {
             })
             .children(tabs)
             .child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+/// In decimal units, as file managers do it
+fn megabytes(bytes: i64) -> String {
+    match bytes as f64 / 1e6 {
+        mb if mb < 1000. => format!("{mb:.1} MB"),
+        mb => format!("{:.1} GB", mb / 1000.),
     }
 }
 

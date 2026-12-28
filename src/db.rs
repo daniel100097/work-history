@@ -71,7 +71,12 @@ pub struct Stats {
     /// Local time
     pub last_screenshot: Option<String>,
     pub waiting_for_ocr: i64,
+    /// Size of the database
     pub bytes: i64,
+    /// The part of it that deleted screenshots left behind. The file does not shrink, new ones go there.
+    pub unused_bytes: i64,
+    /// On how many days something was recorded
+    pub days: i64,
 }
 
 /// A search result
@@ -209,7 +214,9 @@ impl Db {
         Ok(self.0.query_row(
             "SELECT count(*), datetime(max(ts), 'unixepoch', 'localtime'),
                     (SELECT count(*) FROM shots WHERE ocr_done = 0),
-                    (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size())
+                    (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()),
+                    (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()),
+                    (SELECT count(DISTINCT date(started, 'unixepoch', 'localtime')) FROM activity)
              FROM shots",
             [],
             |r| {
@@ -218,6 +225,8 @@ impl Db {
                     last_screenshot: r.get(1)?,
                     waiting_for_ocr: r.get(2)?,
                     bytes: r.get(3)?,
+                    unused_bytes: r.get(4)?,
+                    days: r.get(5)?,
                 })
             },
         )?)
@@ -377,7 +386,15 @@ mod tests {
         assert_eq!(hits(Some("\" OR * NEAR( -"), None, None), 0); // no syntax error
         assert_eq!(hits(None, Some("2026-03-01 12:00"), Some("2026-03-01")), 1);
 
+        // Deleting makes room inside the file, but not a smaller file.
+        db.add_shot(morning, "DP-1", &[7; 1_000_000]).unwrap();
+        db.touch_activity(evening + 86400).unwrap();
+        let before = db.stats().unwrap();
+        assert_eq!((before.screenshots, before.days), (3, 2));
+        assert!(before.bytes > 1_000_000 && before.unused_bytes < 100_000);
         db.delete_before(evening).unwrap();
+        let after = db.stats().unwrap();
+        assert!(after.bytes == before.bytes && after.unused_bytes > 900_000);
         assert_eq!(hits(Some("invoice"), None, None), 0);
         assert_eq!(hits(None, None, None), 1);
 

@@ -68,6 +68,8 @@ pub struct State {
 pub struct Details {
     pub settings: Settings,
     pub stats: Stats,
+    /// On the disk with the history; `None` if that is unknown
+    pub free_bytes: Option<u64>,
     pub mcp_seconds_left: i64,
     pub mcp_url: String,
     pub problems: BTreeMap<String, String>,
@@ -218,6 +220,9 @@ fn state(app: &App, signed_in: bool) -> Result<State> {
             Ok(Details {
                 settings: db.settings()?,
                 stats: db.stats()?,
+                free_bytes: rustix::fs::statvfs(&app.data)
+                    .ok()
+                    .map(|disk| disk.f_bavail * disk.f_frsize),
                 mcp_seconds_left: (app.mcp_until.load(Relaxed) - now()).max(0),
                 mcp_url: format!("http://127.0.0.1:{}/mcp", app.port),
                 problems: app.problems.lock().unwrap().clone(),
