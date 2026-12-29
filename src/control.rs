@@ -21,7 +21,7 @@ pub const MAX_MCP_MINUTES: i64 = 24 * 60;
 /// How many screenshots one `Shots` returns at most
 pub const PAGE: u32 = 200;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub enum Request {
     State {
         /// The user is looking at old screenshots right now.
@@ -53,6 +53,17 @@ pub enum Request {
     },
     /// One screenshot by its id, answered with `Picture`
     Shot(i64),
+    Delete(Vec<i64>),
+    /// Everything that `Shots` finds
+    DeleteFound {
+        words: String,
+        day: Option<String>,
+    },
+    DeleteLast {
+        seconds: i64,
+    },
+    /// Gives the space that deleted screenshots left behind back to the disk
+    Compact,
 }
 
 /// The answer to the requests that do not say otherwise.
@@ -150,7 +161,7 @@ fn line_of<T: Serialize>(result: Result<T>) -> Result<String> {
     Ok(serde_json::to_string(&reply)? + "\n")
 }
 
-/// Reads what was recorded. While somebody does that, they stay signed in.
+/// Reads or deletes what was recorded. While somebody does that, they stay signed in.
 fn history<T>(
     app: &App,
     signed_in_until: &mut i64,
@@ -206,6 +217,22 @@ fn handle(app: &Arc<App>, request: Request, signed_in_until: &mut i64) -> Result
         }
         Request::CheckAutomatically(on) => update::set_automatic(app, on)?,
         Request::InstallUpdate => update::install(app),
+        Request::Delete(ids) => history(app, signed_in_until, |db| db.delete(&ids))?,
+        Request::DeleteFound { words, day } => history(app, signed_in_until, |db| {
+            db.delete_found(&words, day.as_deref())
+        })?,
+        Request::DeleteLast { seconds } => history(app, signed_in_until, |db| {
+            db.delete_between(now().saturating_sub(seconds), i64::MAX)
+        })?,
+        Request::Compact => history(app, signed_in_until, |db| {
+            let stats = db.stats()?;
+            let needed = 2 * (stats.bytes - stats.unused_bytes) as u64;
+            ensure!(
+                free_bytes(app).is_none_or(|free| free > needed),
+                "That needs more free space on the disk for a moment"
+            );
+            db.compact()
+        })?,
         Request::Shots { .. } | Request::Shot(_) => unreachable!("answered above"),
     }
     state(app, *signed_in_until > now())
@@ -219,15 +246,18 @@ fn open(app: &App, open: fn(&std::path::Path, &str) -> Result<Db>, password: &st
     Ok(())
 }
 
+fn free_bytes(app: &App) -> Option<u64> {
+    let disk = rustix::fs::statvfs(&app.data).ok()?;
+    Some(disk.f_bavail * disk.f_frsize)
+}
+
 fn state(app: &App, signed_in: bool) -> Result<State> {
     let details = signed_in.then(|| {
         app.with_db(|db| {
             Ok(Details {
                 settings: db.settings()?,
                 stats: db.stats()?,
-                free_bytes: rustix::fs::statvfs(&app.data)
-                    .ok()
-                    .map(|disk| disk.f_bavail * disk.f_frsize),
+                free_bytes: free_bytes(app),
                 mcp_seconds_left: (app.mcp_until.load(Relaxed) - now()).max(0),
                 mcp_url: format!("http://127.0.0.1:{}/mcp", app.port),
                 problems: app.problems.lock().unwrap().clone(),
@@ -320,6 +350,13 @@ fn password_counts_for_one_window_only() {
         Request::SaveSettings(details.settings),
         unlock("wrong password", 5),
         unlock(password, MAX_MCP_MINUTES + 1),
+        Request::Delete(vec![1]),
+        Request::DeleteLast { seconds: i64::MAX },
+        Request::DeleteFound {
+            words: String::new(),
+            day: None,
+        },
+        Request::Compact,
     ] {
         assert!(second.call(&request).unwrap().is_err());
     }

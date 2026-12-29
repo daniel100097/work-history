@@ -139,7 +139,7 @@ async fn record(app: &App) -> Result<()> {
                 app.with_db(|db| db.add_shot(ts, name, &webp)).transpose()?;
             }
             if settings.keep_days > 0 {
-                app.with_db(|db| db.delete_before(ts - settings.keep_days * 86400))
+                app.with_db(|db| db.delete_between(0, ts - settings.keep_days * 86400))
                     .transpose()?;
             }
             app.report("recorder", None);

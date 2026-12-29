@@ -33,8 +33,8 @@ lock and switch off that access. On GNOME the tray needs the
 Without it, open Work History from the application menu.
 
 "Pause recording", in the window and in the tray menu, stops the recording until you click "Resume recording", which needs
-no password. The history stays unlocked, so agents keep the access they have. "Stop recording and lock" also forgets the
-key and ends the access.
+no password. The history stays unlocked, so agents keep the access they have. "Lock" also forgets the key and ends the
+access.
 
 Text recognition starts with English. Also included are German, French, Spanish, Italian, Portuguese, Dutch and Polish:
 enter for example `eng+deu` in the settings. For other languages, put their
@@ -42,9 +42,22 @@ enter for example `eng+deu` in the settings. For other languages, put their
 
 ## Look through it
 
-After you have entered the password, the tab "History" in the window shows all screenshots, newest first. Search for words
-that were on the screen, pick a day, and click a screenshot to see it large, with its text to copy. The arrow keys go to
-the next one, Escape goes back. While you look at the history nothing is recorded, or every search would find itself.
+After you have entered the password, the page "History" shows all screenshots, newest first. Search for words that were on
+the screen, pick a day, and click a screenshot to see it large, with its text to copy. There you can also save it as a
+PNG. The arrow keys go to the next one, Escape goes back. While you look at the history nothing is recorded, or every
+search would find itself.
+
+## Delete something
+
+- One screenshot: open it and press Delete.
+- Several: tick them, or click them with Ctrl, or with Shift for all in between, and press Delete.
+- A time: the button "Delete" on the page "History" removes the last 15 minutes, the last hour, today, or the whole
+  history. While you search or have picked a day, it also offers everything that was found.
+- Automatically: set "Delete after days" in the settings.
+
+If you delete a time, it is also forgotten that you were active then. If you delete single screenshots or what a search
+found, that stays. The file does not get smaller by itself, new screenshots fill the space first. "Give it back" in the
+settings frees it, and only that removes the last encrypted remains of what you deleted. Agents cannot delete anything.
 
 ## Updates
 
@@ -56,8 +69,8 @@ Version 0.1.0 cannot do this yet. Install the new version over it with the two c
 
 ## Let an agent in
 
-Enter the password in the window together with a number of minutes. Access ends by itself after that time, and also when
-you switch it off, lock, or restart. The window shows the command to add the server to Claude Code. Other clients need
+On the page "Agents", enter the password together with a number of minutes. Access ends by itself after that time, and also
+when you switch it off, lock, or restart. The page shows the command to add the server to Claude Code. Other clients need
 the URL `http://127.0.0.1:4774/mcp` (Streamable HTTP) and the header `Authorization: Bearer <token>`. The token stays
 the same until you change it.
 

@@ -77,6 +77,9 @@ pub struct Stats {
     pub unused_bytes: i64,
     /// On how many days something was recorded
     pub days: i64,
+    pub screenshots_today: i64,
+    /// Minutes with input since midnight
+    pub active_today: i64,
 }
 
 /// A search result
@@ -91,6 +94,13 @@ pub struct Shot {
 }
 
 pub struct Db(Connection);
+
+/// The query for texts that have every word, matched by its beginning. The quotes keep FTS5 from
+/// reading what the user typed as query syntax.
+fn all_words(text: &str) -> String {
+    let words = text.split_whitespace().map(|w| w.replace('"', "\"\""));
+    words.map(|w| format!("\"{w}\"* ")).collect()
+}
 
 /// A zero-byte file is a creation that never finished, not a database.
 pub fn exists(path: &Path) -> bool {
@@ -158,7 +168,7 @@ impl Db {
     pub fn touch_activity(&self, ts: i64) -> Result<()> {
         let extended = self.0.execute(
             "UPDATE activity SET ended = max(ended, ?1)
-             WHERE id = (SELECT max(id) FROM activity) AND abs(ended - ?1) <= ?2",
+             WHERE id = (SELECT id FROM activity ORDER BY ended DESC LIMIT 1) AND abs(ended - ?1) <= ?2",
             [ts, ACTIVITY_GAP_SECS],
         )?;
         if extended == 0 {
@@ -176,11 +186,60 @@ impl Db {
         Ok(())
     }
 
-    pub fn delete_before(&self, ts: i64) -> Result<()> {
-        self.0.execute("DELETE FROM shots WHERE ts < ?1", [ts])?;
-        self.0
-            .execute("DELETE FROM activity WHERE ended < ?1", [ts])?;
+    /// Only the screenshots. That there was activity at that time stays.
+    pub fn delete(&self, ids: &[i64]) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM shots WHERE id IN (SELECT value FROM json_each(?1))",
+            [serde_json::to_string(ids)?],
+        )?;
         Ok(())
+    }
+
+    /// Everything that `search` finds. Without words that is a time, so the activity goes too.
+    pub fn delete_found(&self, query: &str, day: Option<&str>) -> Result<()> {
+        let (from, to) = self.range(day, day)?;
+        let words = all_words(query);
+        if words.is_empty() {
+            return self.delete_between(from, to);
+        }
+        self.0.execute(
+            "DELETE FROM shots WHERE ts >= ?1 AND ts < ?2
+             AND id IN (SELECT rowid FROM ocr WHERE ocr MATCH ?3)",
+            params![from, to, words],
+        )?;
+        Ok(())
+    }
+
+    /// Screenshots and activity, without `to` itself
+    pub fn delete_between(&self, from: i64, to: i64) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        // ponytail: activity that began before and went on after loses its end. That takes a day
+        // without a break; split it into two if somebody manages that.
+        for sql in [
+            "DELETE FROM shots WHERE ts >= ?1 AND ts < ?2",
+            "DELETE FROM activity WHERE started >= ?1 AND ended < ?2",
+            "UPDATE activity SET ended = ?1 - 1 WHERE started < ?1 AND ended >= ?1 AND ?2 > ?1",
+            "UPDATE activity SET started = ?2 WHERE started >= ?1 AND started < ?2",
+        ] {
+            tx.execute(sql, [from, to])?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Makes the file smaller by what deleted screenshots left behind. Needs up to twice the size
+    /// of the rest for a moment.
+    pub fn compact(&self) -> Result<()> {
+        // Deleted words stay in the index until it is written anew.
+        self.0
+            .execute("INSERT INTO ocr(ocr) VALUES ('optimize')", [])?;
+        // VACUUM makes a copy first, which SQLCipher encrypts with the same key. It would be in
+        // memory by default. Nothing else may use such files, because they are not encrypted.
+        self.0.execute_batch("PRAGMA temp_store = FILE")?;
+        let done = self
+            .0
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE)");
+        self.0.execute_batch("PRAGMA temp_store = DEFAULT")?;
+        Ok(done?)
     }
 
     /// The oldest screenshot that has no text yet.
@@ -212,12 +271,15 @@ impl Db {
 
     pub fn stats(&self) -> Result<Stats> {
         Ok(self.0.query_row(
-            "SELECT count(*), datetime(max(ts), 'unixepoch', 'localtime'),
+            "SELECT count(id), datetime(max(ts), 'unixepoch', 'localtime'),
                     (SELECT count(*) FROM shots WHERE ocr_done = 0),
                     (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()),
                     (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()),
-                    (SELECT count(DISTINCT date(started, 'unixepoch', 'localtime')) FROM activity)
-             FROM shots",
+                    (SELECT count(DISTINCT date(started, 'unixepoch', 'localtime')) FROM activity),
+                    (SELECT count(*) FROM shots WHERE ts >= midnight),
+                    (SELECT coalesce(sum(ended - max(started, midnight)) + 59, 0) / 60
+                     FROM activity WHERE ended >= midnight)
+             FROM (SELECT unixepoch('now', 'localtime', 'start of day', 'utc') midnight) LEFT JOIN shots",
             [],
             |r| {
                 Ok(Stats {
@@ -227,6 +289,8 @@ impl Db {
                     bytes: r.get(3)?,
                     unused_bytes: r.get(4)?,
                     days: r.get(5)?,
+                    screenshots_today: r.get(6)?,
+                    active_today: r.get(7)?,
                 })
             },
         )?)
@@ -284,12 +348,7 @@ impl Db {
         offset: u32,
     ) -> Result<Vec<Shot>> {
         let (from, to) = self.range(from, to)?;
-        // Quoting each word keeps FTS5 from reading user text as query syntax.
-        let words: Vec<_> = query
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
-            .collect();
+        let words = all_words(query.unwrap_or_default());
         let row = |r: &Row| {
             Ok(Shot {
                 id: r.get(0)?,
@@ -313,7 +372,7 @@ impl Db {
                  FROM ocr JOIN shots s ON s.id = ocr.rowid
                  WHERE ocr MATCH ?5 AND s.ts >= ?1 AND s.ts < ?2
                  ORDER BY s.ts DESC, s.id DESC LIMIT ?3 OFFSET ?4",
-                params![from, to, limit, offset, words.join(" ")],
+                params![from, to, limit, offset, words],
                 row,
             )
         }
@@ -350,6 +409,75 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletes_exactly_what_was_asked_for() {
+        let dir = std::env::temp_dir().join(format!("work-history-test-{}", crate::random_hex()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = Db::create(&dir.join("t.db"), "long enough").unwrap();
+        let noon = |day| db.range(Some(day), None).unwrap().0 + 12 * 3600;
+        let (monday, tuesday) = (noon("2026-03-02"), noon("2026-03-03"));
+        let fill = || {
+            for start in [monday, tuesday] {
+                for (i, text) in ["secret plan", "secret", "\"plan", "cat"]
+                    .iter()
+                    .enumerate()
+                {
+                    let ts = start + i as i64 * 60;
+                    db.touch_activity(ts).unwrap();
+                    db.add_shot(ts, "DP-1", b"image").unwrap();
+                    let (id, _) = db.next_without_text().unwrap().unwrap();
+                    db.set_text(id, text).unwrap();
+                }
+            }
+        };
+        let left = || {
+            let shots = db.search(None, None, None, 99, 0).unwrap();
+            shots.into_iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        let minutes = |day| -> Vec<i64> {
+            let periods = db.timeline(Some(day), Some(day)).unwrap();
+            periods
+                .iter()
+                .map(|p| p["minutes"].as_i64().unwrap())
+                .collect()
+        };
+        fill();
+        let all = left();
+        assert_eq!(all.len(), 8);
+        db.delete(&[]).unwrap();
+        db.delete(&[all[0], all[5], 12345]).unwrap();
+        assert_eq!(left(), [&all[1..5], &all[6..]].concat());
+        // Nothing that is gone may be found by its text.
+        let found = |words| db.search(Some(words), None, None, 99, 0).unwrap().len();
+        assert_eq!((found("cat"), found("plan")), (1, 3));
+        assert_eq!(minutes("2026-03-02"), [3]); // the activity stays
+
+        db.delete_found("sec plan", Some("2026-03-02")).unwrap();
+        assert_eq!((found("secret"), found("plan"), left().len()), (3, 2, 5));
+        db.delete_found("secret", None).unwrap();
+        assert_eq!((found("secret"), found("plan"), left().len()), (0, 1, 2));
+        db.delete_found(" ", Some("2026-03-02")).unwrap();
+        assert!(minutes("2026-03-02").is_empty() && minutes("2026-03-03") == [3]);
+        assert!(db.delete_found("", Some("bad day")).is_err());
+
+        // The last minutes, while the activity goes on
+        db.delete_between(tuesday + 90, i64::MAX).unwrap();
+        assert_eq!(minutes("2026-03-03"), [2]);
+        db.touch_activity(tuesday + 600).unwrap();
+        assert_eq!(minutes("2026-03-03"), [2, 0]);
+        // Up to a moment in the middle
+        db.delete_between(0, tuesday + 30).unwrap();
+        assert_eq!(minutes("2026-03-03"), [1, 0]);
+
+        db.delete_found("", None).unwrap();
+        let stats = db.stats().unwrap();
+        assert_eq!((stats.screenshots, stats.days), (0, 0));
+        assert!(stats.last_screenshot.is_none());
+        db.add_shot(crate::now(), "DP-1", b"image").unwrap();
+        assert_eq!(db.stats().unwrap().screenshots_today, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn encrypted_store_roundtrip() {
@@ -392,10 +520,15 @@ mod tests {
         let before = db.stats().unwrap();
         assert_eq!((before.screenshots, before.days), (3, 2));
         assert!(before.bytes > 1_000_000 && before.unused_bytes < 100_000);
-        db.delete_before(evening).unwrap();
+        db.delete_between(0, evening).unwrap();
         let after = db.stats().unwrap();
         assert!(after.bytes == before.bytes && after.unused_bytes > 900_000);
         assert_eq!(hits(Some("invoice"), None, None), 0);
+        assert_eq!(hits(None, None, None), 1);
+        db.compact().unwrap();
+        let after = db.stats().unwrap();
+        assert!(after.bytes < 200_000 && after.unused_bytes == 0);
+        assert!(path.metadata().unwrap().len() < 200_000);
         assert_eq!(hits(None, None, None), 1);
 
         drop(db);

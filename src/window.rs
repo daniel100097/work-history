@@ -1,27 +1,37 @@
-//! The window: password, access for agents, settings, updates and the gallery. It runs as a process of its own
-//! and holds nothing but what the recorder tells it.
+//! The window: a door that asks for the password, and behind it the pages. It runs as a process of
+//! its own and holds nothing but what the recorder tells it.
 
 use crate::control::{Client, Details, MAX_MCP_MINUTES, Request, State};
-use crate::gallery::Gallery;
+use crate::gallery::{Gallery, day_name};
 use crate::{random_hex, update};
 use anyhow::{Context as _, Result, ensure};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, StyledExt as _, Theme, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeSet,
+    TitleBar, WindowExt as _, h_flex, v_flex, window_paddings,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 const NAME: &str = "Work History";
 /// Offered when the password is entered to let agents in
 const MCP_MINUTES: &str = "15";
+const SIDEBAR_WIDTH: Pixels = px(210.);
+/// The sidebar shows only its icons in a window that is narrower than this.
+const NARROW: Pixels = px(760.);
+const NARROW_SIDEBAR_WIDTH: Pixels = px(57.);
 
 pub fn open() -> Result<()> {
     // The password passes through here, so it must not end up in a core dump.
@@ -31,9 +41,19 @@ pub fn open() -> Result<()> {
     };
     rustix::process::setrlimit(rustix::process::Resource::Core, nothing)?;
 
-    application().with_assets(assets::Assets).run(|cx| {
+    application().with_assets(assets::AllAssets).run(|cx| {
         init(cx);
-        let bounds = Bounds::centered(None, size(px(960.), px(800.)), cx);
+        let ours: ThemeSet =
+            serde_json::from_str(include_str!("../assets/theme.json")).expect("the theme is valid");
+        let theme = Theme::global_mut(cx);
+        theme.notification.placement = Anchor::BottomRight; // the buttons are at the top
+        for colors in ours.themes {
+            match colors.mode.is_dark() {
+                true => theme.dark_theme = Rc::new(colors),
+                false => theme.light_theme = Rc::new(colors),
+            }
+        }
+        let bounds = Bounds::centered(None, size(px(1080.), px(780.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(380.), px(300.))),
@@ -58,16 +78,27 @@ pub fn open() -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Overview,
+    History,
+    Agents,
+    Settings,
+}
+
 struct View {
     /// `None` while the recorder is not running.
     client: Option<Arc<Client>>,
     state: Option<State>,
+    page: Page,
     /// While it is on display
     gallery: Option<Entity<Gallery>>,
     error: Option<String>,
     busy: bool,
     password: Entity<InputState>,
     repeat: Entity<InputState>,
+    /// Whether the password also lets agents in when it opens the door
+    let_agents_in: bool,
     minutes: Entity<InputState>,
     token: Entity<InputState>,
     interval: Entity<InputState>,
@@ -99,13 +130,16 @@ impl View {
         let view = View {
             client: None,
             state: None,
+            page: Page::Overview,
             gallery: None,
             error: None,
             busy: false,
             password: text(window, cx, Self::enter_password, |i| i.masked(true)),
             repeat: text(window, cx, Self::enter_password, |i| i.masked(true)),
+            let_agents_in: false,
             minutes: text(window, cx, Self::enter_password, |i| {
-                i.default_value("0").min(0.).max(MAX_MCP_MINUTES as f64)
+                let max = MAX_MCP_MINUTES as f64;
+                i.default_value(MCP_MINUTES).min(1.).max(max)
             }),
             token: text(window, cx, Self::save_token, |i| i),
             interval: text(window, cx, Self::save_settings, |i| i.min(5.).max(3600.)),
@@ -167,10 +201,6 @@ impl View {
     /// in, so that it does not overwrite what is being typed.
     fn show(&mut self, state: State, reload: bool, window: &mut Window, cx: &mut Context<Self>) {
         let was_signed_in = self.details().is_some();
-        if was_signed_in != state.details.is_some() {
-            let minutes = if was_signed_in { "0" } else { MCP_MINUTES };
-            set(&self.minutes, minutes, window, cx);
-        }
         if let Some(details) = &state.details
             && (reload || !was_signed_in)
         {
@@ -182,6 +212,8 @@ impl View {
         }
         if was_signed_in && state.details.is_none() {
             self.gallery = None; // nothing may stay visible
+            self.page = Page::Overview;
+            window.close_all_dialogs(cx);
             self.password
                 .update(cx, |input, cx| input.focus(window, cx));
         }
@@ -198,6 +230,11 @@ impl View {
         cx.notify();
         let password = matches!(request, Request::Create { .. } | Request::Unlock { .. });
         let reload = matches!(request, Request::SaveSettings(_));
+        let done = match request {
+            Request::SaveSettings(_) => Some("Saved"),
+            Request::Compact => Some("The space is free again"),
+            _ => None,
+        };
         let reply = cx.background_spawn(async move { client.call(&request) });
         cx.spawn_in(window, async move |this, cx| {
             let reply = reply.await;
@@ -208,6 +245,10 @@ impl View {
                         if password {
                             set(&this.password, "", window, cx);
                             set(&this.repeat, "", window, cx);
+                            this.let_agents_in = false;
+                        }
+                        if let Some(done) = done {
+                            window.push_notification(Notification::success(done), cx);
                         }
                         this.show(state, reload, window, cx);
                     }
@@ -228,10 +269,12 @@ impl View {
                 }
                 Request::Create { password }
             }
+            _ if self.details().is_none() && !self.let_agents_in => Request::Unlock {
+                password,
+                mcp_minutes: 0,
+            },
             _ => match number(&self.minutes, "minutes", cx) {
-                Ok(0) if self.details().is_some() => {
-                    return self.fail("Enter for how many minutes agents get access", cx);
-                }
+                Ok(0) => return self.fail("Enter for how many minutes agents get access", cx),
                 Ok(mcp_minutes) => Request::Unlock {
                     password,
                     mcp_minutes,
@@ -264,15 +307,28 @@ impl View {
         self.send(Request::SaveSettings(settings), window, cx);
     }
 
-    fn select_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.gallery = match (tab, &self.client) {
-            (1, Some(client)) => {
+    fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.error = None;
+        self.gallery = match (page, &self.client) {
+            (Page::History, Some(client)) => {
                 let client = client.clone();
-                Some(cx.new(|cx| Gallery::new(client, window, cx)))
+                let gallery = cx.new(|cx| Gallery::new(client, window, cx));
+                cx.observe(&gallery, |_, _, cx| cx.notify()).detach();
+                Some(gallery)
             }
             _ => None,
         };
         cx.notify();
+    }
+
+    /// Whether the fields differ from what is saved
+    fn has_changes(&self, details: &Details, cx: &App) -> bool {
+        let saved = &details.settings;
+        let differs = |input: &Entity<InputState>, saved: &str| input.read(cx).value() != saved;
+        differs(&self.interval, &saved.interval_secs.to_string())
+            || differs(&self.keep_days, &saved.keep_days.to_string())
+            || differs(&self.languages, &saved.ocr_langs)
     }
 
     fn start_recorder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -330,153 +386,373 @@ impl View {
 
     fn pause_button(&self, state: &State, cx: &mut Context<Self>) -> Button {
         match state.paused {
-            true => self.button("resume", "Resume recording", || Request::Pause(false), cx),
-            false => self.button("pause", "Pause recording", || Request::Pause(true), cx),
+            true => self
+                .button("resume", "Resume recording", || Request::Pause(false), cx)
+                .icon(IconName::Play),
+            false => self
+                .button("pause", "Pause recording", || Request::Pause(true), cx)
+                .icon(IconName::Pause),
         }
     }
 
-    fn password_section(&self, state: &State, cx: &mut Context<Self>) -> Div {
-        let password = field(
-            "Password",
-            None,
-            Input::new(&self.password).mask_toggle(),
-            cx,
-        );
-        if !state.initialized {
-            return section("Choose a password", cx)
-                .child(dim(
-                    "It encrypts everything that gets recorded. There is no way to recover it.",
-                    cx,
-                ))
-                .child(password)
+    fn error(&self, cx: &mut Context<Self>) -> Option<Alert> {
+        let close = cx.listener(|this, _, _, cx| {
+            this.error = None;
+            cx.notify();
+        });
+        let error = self.error.clone()?;
+        Some(Alert::error("error", error).on_close(close))
+    }
+
+    /// Everything that is visible without the password
+    fn door(&self, state: &State, cx: &mut Context<Self>) -> Div {
+        let password = Input::new(&self.password).mask_toggle();
+        let form = v_flex().gap_4().w_full();
+        let (title, text, form) = if !state.initialized {
+            let form = form
+                .child(field("Password", None, password, cx))
                 .child(field("Repeat password", None, Input::new(&self.repeat), cx))
                 .child(
-                    h_flex().child(
+                    self.action("create", "Start recording", Self::enter_password, cx)
+                        .primary()
+                        .loading(self.busy),
+                );
+            (
+                "Choose a password",
+                "It encrypts everything that gets recorded. There is no way to recover it.",
+                form,
+            )
+        } else {
+            let (title, text, button) = match (state.unlocked, state.paused) {
+                (false, _) => ("Locked", "Nothing is being recorded.", "Unlock"),
+                (true, true) => ("Sign in", "Recording is paused.", "Sign in"),
+                (true, false) => ("Sign in", "Recording is running.", "Sign in"),
+            };
+            let form = form
+                .child(field("Password", None, password, cx))
+                .child(
+                    h_flex()
+                        .h(px(32.))
+                        .gap_2()
+                        .child(
+                            Checkbox::new("let-agents-in")
+                                .label("Let agents read for")
+                                .checked(self.let_agents_in)
+                                .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                    this.let_agents_in = *on;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(px(110.))
+                                .child(NumberInput::new(&self.minutes).small()),
+                        )
+                        .child(div().text_sm().child("min")),
+                )
+                .child(
+                    self.action("unlock", button, Self::enter_password, cx)
+                        .primary()
+                        .loading(self.busy),
+                )
+                .when(state.unlocked, |form| {
+                    form.child(self.pause_button(state, cx))
+                });
+            (title, text, form)
+        };
+        centered()
+            .child(
+                card(cx)
+                    .items_center()
+                    .p_8()
+                    .child(logo(64.))
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_xl().font_semibold().child(title))
+                            .child(dim(text, cx).text_center()),
+                    )
+                    .children(self.error(cx))
+                    .child(form),
+            )
+            .children(has_news(state).then(|| self.update_card(state, cx)))
+    }
+
+    fn sidebar(
+        &self,
+        state: &State,
+        details: &Details,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let items = [
+            (Page::Overview, "Overview", IconName::LayoutDashboard),
+            (Page::History, "History", IconName::Images),
+            (Page::Agents, "Agents", IconName::Bot),
+            (Page::Settings, "Settings", IconName::Settings),
+        ];
+        let theme = cx.theme();
+        let (radius, hover, hint) = (theme.radius, theme.accent, theme.ring);
+        let (chosen, chosen_text) = (theme.sidebar_accent, theme.sidebar_accent_foreground);
+        let items = items.map(|(page, label, icon)| {
+            h_flex()
+                .id(label)
+                .h(px(36.))
+                .px(px(9.))
+                .gap_2p5()
+                .rounded(radius)
+                .border_1()
+                .border_color(transparent_black())
+                .text_sm()
+                .cursor_pointer()
+                .tab_index(0) // Enter opens it, too
+                .focus_visible(|style| style.border_color(hint))
+                .map(|item| match self.page == page {
+                    true => item.bg(chosen).text_color(chosen_text).font_medium(),
+                    false => item.hover(|style| style.bg(hover)),
+                })
+                .child(Icon::new(icon))
+                .map(|item| match narrow {
+                    true => item.tooltip(move |window, cx| Tooltip::new(label).build(window, cx)),
+                    false => item.child(label),
+                })
+                .on_click(cx.listener(move |this, _, window, cx| this.go(page, window, cx)))
+        });
+        let (status, color) = match recording(state, details, cx) {
+            // The recorder waits while somebody looks at old screenshots.
+            ("Recording", ..) if self.page == Page::History => ("On hold", cx.theme().warning),
+            (status, _, color) => (status, color),
+        };
+        let (id, icon, tooltip, request): (_, _, _, fn() -> Request) = match state.paused {
+            true => ("quick-resume", IconName::Play, "Resume recording", || {
+                Request::Pause(false)
+            }),
+            false => ("quick-pause", IconName::Pause, "Pause recording", || {
+                Request::Pause(true)
+            }),
+        };
+        let toggle = Button::new(id)
+            .icon(icon)
+            .tooltip(tooltip)
+            .small()
+            .ghost()
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, window, cx| this.send(request(), window, cx)));
+        v_flex()
+            .h_full()
+            .flex_none()
+            .w(if narrow {
+                NARROW_SIDEBAR_WIDTH
+            } else {
+                SIDEBAR_WIDTH
+            })
+            .p_2()
+            .gap_1()
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().sidebar_foreground)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .children(items)
+            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .when(narrow, |row| row.justify_center())
+                    .when(!narrow, |row| {
+                        row.pl_2()
+                            .child(div().size_2().flex_none().rounded_full().bg(color))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().child(status))
+                    })
+                    .child(toggle),
+            )
+    }
+
+    fn overview(&self, state: &State, details: &Details, cx: &mut Context<Self>) -> Div {
+        let stats = &details.stats;
+        let (title, icon, color) = recording(state, details, cx);
+        let mut last = match &stats.last_screenshot {
+            None => "No screenshots yet".into(),
+            Some(time) => {
+                let clock = time.get(11..16).unwrap_or_default();
+                format!("Last screenshot: {}, {clock}", day_name(time))
+            }
+        };
+        if stats.waiting_for_ocr > 0 {
+            last += &format!(". Text of {} not read yet", stats.waiting_for_ocr);
+        }
+        let status = card(cx).child(
+            h_flex()
+                .flex_wrap()
+                .gap_4()
+                .child(badge(icon, color))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(200.))
+                        .child(div().text_lg().font_semibold().child(title))
+                        .child(dim(last, cx)),
+                )
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            self.pause_button(state, cx)
+                                .when(state.paused, |button| button.primary()),
+                        )
+                        .child(
+                            self.button("lock", "Lock", || Request::Lock, cx)
+                                .icon(IconName::Lock)
+                                .tooltip("Stops the recording until you enter the password again"),
+                        ),
+                ),
+        );
+        let days = match stats.days {
+            1 => "Recorded on 1 day".into(),
+            days => format!("Recorded on {} days", thousands(days)),
+        };
+        let free = details.free_bytes.map(|free| megabytes(free as i64));
+        let numbers = h_flex()
+            .flex_wrap()
+            .items_stretch()
+            .gap_4()
+            .child(tile(
+                IconName::Clock,
+                "Active today",
+                duration(stats.active_today),
+                days,
+                cx,
+            ))
+            .child(tile(
+                IconName::Images,
+                "Screenshots",
+                thousands(stats.screenshots),
+                format!("{} today", thousands(stats.screenshots_today)),
+                cx,
+            ))
+            .child(tile(
+                IconName::HardDrive,
+                "Storage",
+                megabytes(stats.bytes),
+                free.map_or(String::new(), |free| format!("{free} free on the disk")),
+                cx,
+            ));
+        let agents = card(cx).child(
+            h_flex()
+                .flex_wrap()
+                .gap_4()
+                .child(badge(IconName::Bot, agents_color(details, cx)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(200.))
+                        .child(div().font_semibold().child(agents_title(details)))
+                        .child(dim(
+                            "They can search the history only while you allow it.",
+                            cx,
+                        )),
+                )
+                .child(match details.mcp_seconds_left {
+                    0 => self.action(
+                        "to-agents",
+                        "Allow access",
+                        |this, window, cx| this.go(Page::Agents, window, cx),
+                        cx,
+                    ),
+                    _ => self.button("mcp-off", "Switch off now", || Request::McpOff, cx),
+                }),
+        );
+        page("Overview")
+            .children(self.error(cx))
+            .children(details.problems.iter().map(|(part, problem)| {
+                Alert::error(SharedString::from(part.clone()), problem.clone()).title(
+                    match &part[..] {
+                        "ocr" => "The text cannot be read".into(),
+                        "recorder" => "No screenshots can be taken".into(),
+                        part => SharedString::from(part.to_string()),
+                    },
+                )
+            }))
+            // An update comes first, because after it the password is needed again.
+            .children(has_news(state).then(|| self.update_card(state, cx)))
+            .child(status)
+            .child(numbers)
+            .child(agents)
+    }
+
+    fn agents(&self, details: &Details, cx: &mut Context<Self>) -> Div {
+        let allowed = details.mcp_seconds_left > 0;
+        let presets = [
+            ("15 min", "15"),
+            ("1 hour", "60"),
+            ("4 hours", "240"),
+            ("8 hours", "480"),
+        ];
+        let presets = presets.map(|(label, minutes)| {
+            self.action(
+                label,
+                label,
+                move |this, window, cx| set(&this.minutes, minutes, window, cx),
+                cx,
+            )
+            .small()
+        });
+        let access = card(cx)
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(badge(IconName::Bot, agents_color(details, cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_lg().font_semibold().child(agents_title(details)))
+                            .child(dim(
+                                "They can search and look at screenshots, but not delete any. \
+                                 What an agent reads goes to the company that runs its model.",
+                                cx,
+                            )),
+                    ),
+            )
+            .child(field(
+                "Minutes",
+                None,
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(div().w(px(140.)).child(NumberInput::new(&self.minutes)))
+                    .children(presets),
+                cx,
+            ))
+            .child(field(
+                "Password",
+                None,
+                Input::new(&self.password).mask_toggle(),
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
                         self.action(
-                            "create",
-                            "Set password and start recording",
+                            "allow",
+                            if allowed {
+                                "Change the time"
+                            } else {
+                                "Allow access"
+                            },
                             Self::enter_password,
                             cx,
                         )
                         .primary()
                         .loading(self.busy),
-                    ),
-                );
-        }
-        let minutes_left = self.details().map(|d| (d.mcp_seconds_left + 59) / 60);
-        let (title, text, button) = match minutes_left {
-            Some(0) => (
-                "Agents have no access".into(),
-                "Enter the password to allow access.",
-                "Allow access",
-            ),
-            Some(minutes) => (
-                format!("Agents can read the history for {minutes} more min"),
-                "Enter the password to change the time that is left.",
-                "Allow access",
-            ),
-            None if state.paused => ("Sign in".into(), "Recording is paused.", "Sign in"),
-            None if state.unlocked => ("Sign in".into(), "Recording is running.", "Sign in"),
-            None => (
-                "Locked, nothing is being recorded".into(),
-                "Enter the password to start recording.",
-                "Unlock",
-            ),
-        };
-        let allow = field(
-            "Let agents read the history for this many minutes",
-            None,
-            div().w(px(150.)).child(NumberInput::new(&self.minutes)),
-            cx,
-        );
-        section(title, cx)
-            .child(dim(text, cx))
-            .child(password)
-            .child(allow)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        self.action("unlock", button, Self::enter_password, cx)
-                            .primary()
-                            .loading(self.busy),
                     )
-                    .when(minutes_left.is_some_and(|m| m > 0), |row| {
+                    .when(allowed, |row| {
                         row.child(self.button("mcp-off", "Switch off now", || Request::McpOff, cx))
-                    })
-                    // Signed in, it is in the section about the recording.
-                    .when(minutes_left.is_none() && state.unlocked, |row| {
-                        row.child(self.pause_button(state, cx))
                     }),
-            )
-    }
+            );
 
-    fn recording_section(&self, state: &State, details: &Details, cx: &mut Context<Self>) -> Div {
-        let stats = &details.stats;
-        let mut text = format!(
-            "{} screenshot{}. Last one: {}.",
-            stats.screenshots,
-            if stats.screenshots == 1 { "" } else { "s" },
-            stats.last_screenshot.as_deref().unwrap_or("none yet"),
-        );
-        if stats.waiting_for_ocr > 0 {
-            text += &format!(" {} waiting for text recognition.", stats.waiting_for_ocr);
-        }
-        let title = match details.problems.contains_key("recorder") {
-            _ if state.paused => "Recording is paused",
-            true => "Recording has a problem",
-            false => "Recording",
-        };
-        section(title, cx)
-            .child(dim(text, cx))
-            .children(details.problems.iter().map(|(part, problem)| {
-                div()
-                    .text_color(cx.theme().danger)
-                    .child(format!("{part}: {problem}"))
-            }))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        self.pause_button(state, cx)
-                            .when(state.paused, |button| button.primary()),
-                    )
-                    .child(self.button("lock", "Stop recording and lock", || Request::Lock, cx)),
-            )
-    }
-
-    fn storage_section(&self, details: &Details, cx: &mut Context<Self>) -> Div {
-        let stats = &details.stats;
-        let mut growth = String::new();
-        // The first day is not over yet, so it says little.
-        if stats.days > 1 {
-            let per_day = (stats.bytes - stats.unused_bytes) / stats.days;
-            growth = format!("About {} for each day of work. ", megabytes(per_day));
-        }
-        if let Some(free) = details.free_bytes {
-            growth += &format!("{} are free on this disk.", megabytes(free as i64));
-        }
-        let limit = match details.settings.keep_days {
-            0 => {
-                "Nothing gets deleted. You can change that below with \"Delete after days\".".into()
-            }
-            1 => "Screenshots are deleted after 1 day.".into(),
-            days => format!("Screenshots are deleted after {days} days."),
-        };
-        section(format!("{} of storage used", megabytes(stats.bytes)), cx)
-            .when(stats.unused_bytes > 1_000_000, |section| {
-                let unused = megabytes(stats.unused_bytes);
-                section.child(dim(
-                    format!("{unused} of that is empty, left by deleted screenshots. New ones fill it first."),
-                    cx,
-                ))
-            })
-            .child(dim(growth, cx))
-            .child(dim(limit, cx))
-    }
-
-    fn connect_section(&self, details: &Details, cx: &mut Context<Self>) -> Div {
         let command = format!(
             "claude mcp add --transport http work-history {} --header \"Authorization: Bearer {}\"",
             details.mcp_url, details.settings.mcp_token
@@ -484,21 +760,26 @@ impl View {
         let new_token = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
             set(&this.token, &random_hex(), window, cx)
         };
-        section("Connect an agent", cx)
+        let token_changed = self.token.read(cx).value() != details.settings.mcp_token;
+        let connect = card(cx)
+            .child(heading("Connect an agent"))
             .child(dim("Run this once to add the server to Claude Code:", cx))
             .child(
-                v_flex()
+                h_flex()
+                    .items_start()
                     .gap_2()
                     .p_3()
                     .rounded(cx.theme().radius)
                     .bg(cx.theme().muted)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_xs()
                             .child(command.clone()),
                     )
-                    .child(h_flex().child(Clipboard::new("copy").label("Copy").value(command))),
+                    .child(Clipboard::new("copy").tooltip("Copy").value(command)),
             )
             .child(field(
                 "Token",
@@ -509,158 +790,206 @@ impl View {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(self.action("save-token", "Save token", Self::save_token, cx))
+                    .child(
+                        self.action("save-token", "Save token", Self::save_token, cx)
+                            .disabled(self.busy || !token_changed),
+                    )
                     .child(
                         self.action("new-token", "Generate a new one", new_token, cx)
                             .ghost(),
                     ),
-            )
+            );
+        page("Agents")
+            .children(self.error(cx))
+            .child(access)
+            .child(connect)
     }
 
-    fn settings_section(&self, cx: &mut Context<Self>) -> Div {
+    fn settings(&self, state: &State, details: &Details, cx: &mut Context<Self>) -> Div {
         let number = |input| div().w(px(150.)).child(NumberInput::new(input));
-        section("Settings", cx)
-            .child(field(
+        let changed = self.has_changes(details, cx);
+        let recording = card(cx)
+            .child(heading("Recording"))
+            .child(setting(
                 "Seconds between screenshots",
-                None,
+                "Only while you use the keyboard or the mouse.",
                 number(&self.interval),
                 cx,
             ))
-            .child(field(
+            .child(setting(
                 "Delete after days",
-                Some("0 keeps everything."),
+                "0 keeps everything.",
                 number(&self.keep_days),
                 cx,
             ))
-            .child(field(
-                "Text recognition languages",
-                Some("eng, deu, fra, spa, ita, por, nld, pol. Several as eng+deu."),
-                Input::new(&self.languages),
+            .child(setting(
+                "Languages of the text",
+                "eng, deu, fra, spa, ita, por, nld, pol. Several as eng+deu.",
+                div().w(px(150.)).child(Input::new(&self.languages)),
                 cx,
             ))
-            .child(h_flex().child(self.action("save", "Save", Self::save_settings, cx)))
+            .child(
+                h_flex().child(
+                    self.action("save", "Save", Self::save_settings, cx)
+                        .primary()
+                        .disabled(self.busy || !changed),
+                ),
+            );
+
+        let stats = &details.stats;
+        let mut used = format!("{} used.", megabytes(stats.bytes));
+        // The first day is not over yet, so it says little.
+        if stats.days > 1 {
+            let per_day = (stats.bytes - stats.unused_bytes) / stats.days;
+            used += &format!(" About {} for each day of work.", megabytes(per_day));
+        }
+        if let Some(free) = details.free_bytes {
+            used += &format!(" {} are free on this disk.", megabytes(free as i64));
+        }
+        let storage = card(cx)
+            .child(heading("Storage"))
+            .child(dim(used, cx))
+            .when(stats.unused_bytes > 1_000_000, |card| {
+                card.child(setting(
+                    format!("{} are empty", megabytes(stats.unused_bytes)),
+                    "Left by deleted screenshots. New ones fill it first. Giving it back to the disk \
+                     can take minutes, and nothing is recorded meanwhile.",
+                    self.button("compact", "Give it back", || Request::Compact, cx)
+                        .loading(self.busy),
+                    cx,
+                ))
+            });
+        page("Settings")
+            .children(self.error(cx))
+            .child(recording)
+            .child(storage)
+            .child(self.update_card(state, cx))
     }
 
-    fn update_section(&self, state: &State, cx: &mut Context<Self>) -> Div {
+    fn update_card(&self, state: &State, cx: &mut Context<Self>) -> Div {
         use update::{Status, VERSION};
-        let check = self.button("check", "Look now", || Request::CheckForUpdate, cx);
-        let section = match &state.update {
+        let card = card(cx);
+        let (title, text) = match &state.update {
+            Status::Available(version) => (
+                format!("Version {version} is available"),
+                format!(
+                    "You have {VERSION}. After the update, nothing is recorded until you enter the \
+                     password again."
+                ),
+            ),
+            Status::Installing(version) => (
+                format!("Installing version {version}"),
+                "This window closes and opens again when that is done.".into(),
+            ),
+            Status::Checking => (
+                "Updates".into(),
+                format!("Version {VERSION}. Looking for a newer one…"),
+            ),
+            Status::Unknown => ("Updates".into(), format!("Version {VERSION}.")),
+            Status::UpToDate => (
+                "Updates".into(),
+                format!("Version {VERSION} is the newest."),
+            ),
+            Status::Failed(error) => ("Updates".into(), format!("Version {VERSION}. {error}")),
+        };
+        let buttons = match &state.update {
             Status::Available(version) => {
                 let page = update::release_page(version);
-                section(format!("Version {version} is available"), cx)
-                    .child(dim(
-                        format!(
-                            "You have {VERSION}. After the update, nothing is recorded until you \
-                             enter the password again."
-                        ),
-                        cx,
-                    ))
+                h_flex()
+                    .gap_2()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                self.button(
-                                    "install",
-                                    "Update and restart",
-                                    || Request::InstallUpdate,
-                                    cx,
-                                )
-                                .primary(),
-                            )
-                            .child(
-                                Button::new("changes")
-                                    .label("What is new")
-                                    .ghost()
-                                    .on_click(move |_, _, cx| cx.open_url(&page)),
-                            ),
+                        self.button(
+                            "install",
+                            "Update and restart",
+                            || Request::InstallUpdate,
+                            cx,
+                        )
+                        .icon(IconName::Download)
+                        .primary(),
+                    )
+                    .child(
+                        Button::new("changes")
+                            .label("What is new")
+                            .ghost()
+                            .on_click(move |_, _, cx| cx.open_url(&page)),
                     )
             }
-            Status::Installing(version) => section(format!("Installing version {version}"), cx)
-                .child(dim(
-                    "This window closes and opens again when that is done.",
-                    cx,
-                )),
-            Status::Checking => section("Updates", cx).child(dim(
-                format!("Version {VERSION}. Looking for a newer one…"),
-                cx,
-            )),
-            Status::Unknown => section("Updates", cx)
-                .child(dim(format!("Version {VERSION}."), cx))
-                .child(h_flex().child(check)),
-            Status::UpToDate => section("Updates", cx)
-                .child(dim(format!("Version {VERSION} is the newest."), cx))
-                .child(h_flex().child(check)),
-            Status::Failed(error) => section("Updates", cx)
-                .child(dim(format!("Version {VERSION}. {error}"), cx))
-                .child(h_flex().child(check)),
+            Status::Installing(_) => h_flex(),
+            status => h_flex().child(
+                self.button("check", "Look now", || Request::CheckForUpdate, cx)
+                    .loading(matches!(status, Status::Checking)),
+            ),
         };
-        section.child(
-            Switch::new("automatic")
-                .label("Ask GitHub for a new version once a day")
-                .checked(state.check_automatically)
-                .on_change(cx.listener(|this, on: &bool, window, cx| {
-                    this.send(Request::CheckAutomatically(*on), window, cx)
-                })),
-        )
+        card.child(heading(title))
+            .child(dim(text, cx))
+            .child(buttons)
+            .when(self.page == Page::Settings, |card| {
+                card.child(
+                    Switch::new("automatic")
+                        .label("Ask GitHub for a new version once a day")
+                        .checked(state.check_automatically)
+                        .on_change(cx.listener(|this, on: &bool, window, cx| {
+                            this.send(Request::CheckAutomatically(*on), window, cx)
+                        })),
+                )
+            })
     }
 }
 
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut page = v_flex().gap_4().p_4().w_full().max_w(px(640.)).mx_auto();
-        if let Some(error) = &self.error {
-            page = page.child(div().text_color(cx.theme().danger).child(error.clone()));
-        }
-        if let Some(state) = &self.state {
-            // An update comes first, because after it the password is needed again.
-            let update = self.update_section(state, cx);
-            let (first, last) = match state.update {
-                update::Status::Available(_) | update::Status::Installing(_) => {
-                    (Some(update), None)
-                }
-                _ => (None, Some(update)),
-            };
-            page = page
-                .children(first)
-                .children(self.details().map(|d| self.recording_section(state, d, cx)))
-                .children(self.details().map(|d| self.storage_section(d, cx)))
-                .child(self.password_section(state, cx))
-                .children(self.details().map(|d| self.connect_section(d, cx)))
-                .children(self.details().map(|_| self.settings_section(cx)))
-                .children(last);
-        } else {
-            page = page.child(
-                section("The recorder is not running", cx).child(
-                    h_flex().child(
-                        self.action("start", "Start it", Self::start_recorder, cx)
-                            .primary(),
-                    ),
-                ),
-            );
-        }
-        let tabs = self.details().map(|_| {
-            div().px_4().pt_3().child(
-                TabBar::new("tabs")
-                    .segmented()
-                    .selected_index(self.gallery.is_some() as usize)
-                    .on_click(cx.listener(|this, tab: &usize, window, cx| {
-                        this.select_tab(*tab, window, cx)
-                    }))
-                    .child(Tab::new().label("Overview"))
-                    .child(Tab::new().label("History")),
-            )
-        });
-        let content = match &self.gallery {
-            Some(gallery) => div()
-                .size_full()
-                .p_4()
-                .child(gallery.clone())
+        let paddings = window_paddings(window);
+        let width = window.viewport_size().width - paddings.left - paddings.right;
+        let scrolling = |page: Div| div().size_full().overflow_y_scrollbar().child(page);
+        let content = match (&self.state, self.details()) {
+            (None, _) => centered()
+                .child(
+                    card(cx)
+                        .items_center()
+                        .p_8()
+                        .child(logo(64.))
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_semibold()
+                                .child("The recorder is not running"),
+                        )
+                        .children(self.error(cx))
+                        .child(
+                            self.action("start", "Start it", Self::start_recorder, cx)
+                                .primary(),
+                        ),
+                )
                 .into_any_element(),
-            None => div()
-                .size_full()
-                .overflow_y_scrollbar()
-                .child(page)
-                .into_any_element(),
+            (Some(state), None) => scrolling(self.door(state, cx)).into_any_element(),
+            (Some(state), Some(details)) => {
+                let narrow = width < NARROW;
+                // A single screenshot gets the whole window.
+                let single = self.gallery.as_ref().is_some_and(|g| g.read(cx).is_open());
+                let sidebar = match (single, narrow) {
+                    (true, _) => px(0.),
+                    (_, true) => NARROW_SIDEBAR_WIDTH,
+                    _ => SIDEBAR_WIDTH,
+                };
+                let page = match (self.page, &self.gallery) {
+                    (Page::History, Some(gallery)) => {
+                        gallery.update(cx, |gallery, _| gallery.width = width - sidebar);
+                        gallery.clone().into_any_element()
+                    }
+                    (Page::Agents, _) => scrolling(self.agents(details, cx)).into_any_element(),
+                    (Page::Settings, _) => {
+                        scrolling(self.settings(state, details, cx)).into_any_element()
+                    }
+                    _ => scrolling(self.overview(state, details, cx)).into_any_element(),
+                };
+                h_flex()
+                    .size_full()
+                    .when(!single, |row| {
+                        row.child(self.sidebar(state, details, narrow, cx))
+                    })
+                    .child(div().flex_1().min_w_0().h_full().child(page))
+                    .into_any_element()
+            }
         };
         let own_title_bar = matches!(window.window_decorations(), Decorations::Client { .. });
         v_flex()
@@ -668,10 +997,51 @@ impl Render for View {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .when(own_title_bar, |view| {
-                view.child(TitleBar::new().child(NAME))
+                view.child(
+                    TitleBar::new().child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .font_medium()
+                            .child(logo(18.))
+                            .child(NAME),
+                    ),
+                )
             })
-            .children(tabs)
             .child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+/// Whether the update is worth showing outside of the settings
+fn has_news(state: &State) -> bool {
+    use update::Status::{Available, Installing};
+    matches!(state.update, Available(_) | Installing(_))
+}
+
+fn recording(state: &State, details: &Details, cx: &App) -> (&'static str, IconName, Hsla) {
+    let theme = cx.theme();
+    match details.problems.contains_key("recorder") {
+        _ if state.paused => ("Recording is paused", IconName::Pause, theme.warning),
+        true => (
+            "Recording has a problem",
+            IconName::TriangleAlert,
+            theme.danger,
+        ),
+        false => ("Recording", IconName::Monitor, theme.success),
+    }
+}
+
+fn agents_title(details: &Details) -> String {
+    match (details.mcp_seconds_left + 59) / 60 {
+        0 => "Agents have no access".into(),
+        minutes => format!("Agents can read for {} more", duration(minutes)),
+    }
+}
+
+fn agents_color(details: &Details, cx: &App) -> Hsla {
+    match details.mcp_seconds_left {
+        0 => cx.theme().muted_foreground,
+        _ => cx.theme().warning,
     }
 }
 
@@ -683,14 +1053,98 @@ fn megabytes(bytes: i64) -> String {
     }
 }
 
-fn section(title: impl Into<SharedString>, cx: &App) -> Div {
+fn duration(minutes: i64) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    }
+}
+
+/// 1234567 as 1,234,567
+fn thousands(number: i64) -> String {
+    let digits = number.to_string().into_bytes();
+    let groups: Vec<_> = digits
+        .rchunks(3)
+        .rev()
+        .map(String::from_utf8_lossy)
+        .collect();
+    groups.join(",")
+}
+
+fn logo(size: f32) -> Img {
+    let svg = include_bytes!("../assets/logo.svg").to_vec();
+    img(Arc::new(Image::from_bytes(ImageFormat::Svg, svg))).size(px(size))
+}
+
+fn page(title: &'static str) -> Div {
     v_flex()
-        .gap_3()
+        .gap_4()
+        .p_6()
+        .w_full()
+        .max_w(px(780.))
+        .mx_auto()
+        .child(div().text_2xl().font_semibold().child(title))
+}
+
+/// For the little there is to see before signing in
+fn centered() -> Div {
+    v_flex()
+        .min_h_full()
+        .justify_center()
+        .gap_4()
         .p_4()
+        .w_full()
+        .max_w(px(420.))
+        .mx_auto()
+}
+
+fn card(cx: &App) -> Div {
+    v_flex()
+        .gap_4()
+        .p_5()
         .border_1()
         .border_color(cx.theme().border)
         .rounded(cx.theme().radius_lg)
-        .child(div().font_semibold().child(title.into()))
+        .bg(cx.theme().popover)
+        .shadow_xs()
+}
+
+fn heading(title: impl Into<SharedString>) -> Div {
+    div().font_semibold().child(title.into())
+}
+
+fn badge(icon: IconName, color: Hsla) -> Div {
+    h_flex()
+        .flex_none()
+        .size(px(44.))
+        .justify_center()
+        .rounded_full()
+        .bg(color.opacity(0.14))
+        .child(Icon::new(icon).text_color(color).with_size(px(22.)))
+}
+
+/// One number
+fn tile(
+    icon: IconName,
+    label: &'static str,
+    value: String,
+    more: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
+    card(cx)
+        .flex_1()
+        .min_w(px(170.))
+        .gap_1()
+        .child(
+            h_flex()
+                .gap_2()
+                .text_color(cx.theme().muted_foreground)
+                .child(Icon::new(icon).small())
+                .child(div().text_sm().child(label)),
+        )
+        .child(div().text_2xl().font_semibold().child(value))
+        .child(dim(more, cx).text_xs())
 }
 
 fn dim(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -707,10 +1161,31 @@ fn field(
     cx: &App,
 ) -> Div {
     v_flex()
-        .gap_1()
-        .child(div().text_sm().child(label))
+        .w_full()
+        .gap_1p5()
+        .child(div().text_sm().font_medium().child(label))
         .child(input)
         .children(hint.map(|hint| dim(hint, cx).text_xs()))
+}
+
+/// What it is on the left, and the control for it on the right
+fn setting(
+    label: impl Into<SharedString>,
+    hint: &'static str,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    h_flex()
+        .justify_between()
+        .gap_4()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().font_medium().child(label.into()))
+                .child(dim(hint, cx).text_xs()),
+        )
+        .child(div().flex_none().child(control))
 }
 
 fn set(input: &Entity<InputState>, value: &str, window: &mut Window, cx: &mut App) {
@@ -724,4 +1199,20 @@ fn number(input: &Entity<InputState>, what: &str, cx: &App) -> Result<i64> {
         .trim()
         .parse()
         .with_context(|| format!("Enter the {what} as a whole number"))
+}
+
+// In a module, because GPUI has its own `test`.
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn numbers_are_readable() {
+        assert_eq!(
+            [0, 999, 1000, 1234567].map(super::thousands),
+            ["0", "999", "1,000", "1,234,567"]
+        );
+        assert_eq!(
+            [0, 59, 120, 192].map(super::duration),
+            ["0 min", "59 min", "2 h", "3 h 12 min"]
+        );
+    }
 }
