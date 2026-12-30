@@ -37,8 +37,9 @@ pub enum Request {
     },
     SaveSettings(Settings),
     McpOff,
-    /// `false` resumes
-    Pause(bool),
+    /// For this many minutes, or until `Resume`
+    Pause(Option<u32>),
+    Resume,
     Lock,
     CheckForUpdate,
     CheckAutomatically(bool),
@@ -71,7 +72,8 @@ pub enum Request {
 pub struct State {
     pub initialized: bool,
     pub unlocked: bool,
-    pub paused: bool,
+    /// As in `App`, `None` without a pause
+    pub paused_until: Option<i64>,
     /// Only for a window in which the password was entered.
     pub details: Option<Details>,
     pub update: update::Status,
@@ -207,7 +209,8 @@ fn handle(app: &Arc<App>, request: Request, signed_in_until: &mut i64) -> Result
         // Taking access away needs no password.
         Request::McpOff => app.mcp_off(),
         // Neither does this, resuming only continues what the password has started.
-        Request::Pause(on) => app.pause(on),
+        Request::Pause(minutes) => app.pause(minutes),
+        Request::Resume => app.resume(),
         Request::Lock => {
             app.lock();
             *signed_in_until = 0;
@@ -267,7 +270,7 @@ fn state(app: &App, signed_in: bool) -> Result<State> {
     Ok(State {
         initialized: db::exists(&app.db_path()),
         unlocked: app.db.lock().unwrap().is_some(),
-        paused: app.paused.load(Relaxed),
+        paused_until: app.paused_until(),
         details: details.flatten().transpose()?,
         update: app.updates.status(),
         check_automatically: update::is_automatic(app),
@@ -373,16 +376,22 @@ fn password_counts_for_one_window_only() {
     assert!(agents_get_in());
 
     // A pause takes nothing away from agents, and signing in does not end it.
-    let paused = |request| window().call(&request).unwrap().unwrap().paused;
-    assert!(paused(Request::Pause(true)) && agents_get_in());
-    assert!(paused(unlock(password, 0)));
-    assert!(!paused(Request::Pause(false)));
-    assert!(paused(Request::Pause(true)));
+    let paused = |request| window().call(&request).unwrap().unwrap().paused_until;
+    assert_eq!(paused(Request::Pause(None)), Some(i64::MAX));
+    assert!(agents_get_in());
+    assert_eq!(paused(unlock(password, 0)), Some(i64::MAX));
+    assert_eq!(paused(Request::Resume), None);
+    // It can also end by itself.
+    let left = paused(Request::Pause(Some(15))).unwrap() - now();
+    assert!((890..=900).contains(&left));
+    app.paused_until.store(now(), Relaxed);
+    assert_eq!(paused(LOOK), None);
+    assert!(paused(Request::Pause(None)).is_some());
 
     let state = second.call(&Request::Lock).unwrap().unwrap();
     assert!(!state.unlocked && state.details.is_none() && !agents_get_in());
     // The password always starts the recording.
-    assert!(!state.paused && !paused(Request::Pause(true)));
+    assert!(state.paused_until.is_none() && paused(Request::Pause(None)).is_none());
     assert!(app.with_db(|_| Ok(())).is_none());
     assert!(second.shots(String::new(), None, 0).is_err() && first.shot(1).is_err());
     std::fs::remove_dir_all(data).unwrap();

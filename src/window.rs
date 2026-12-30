@@ -3,7 +3,7 @@
 
 use crate::control::{Client, Details, MAX_MCP_MINUTES, Request, State};
 use crate::gallery::{Gallery, day_name};
-use crate::{random_hex, update};
+use crate::{PAUSES, pause_text, random_hex, update};
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::alert::Alert;
@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
@@ -384,15 +385,41 @@ impl View {
             .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
     }
 
-    fn pause_button(&self, state: &State, cx: &mut Context<Self>) -> Button {
-        match state.paused {
-            true => self
-                .button("resume", "Resume recording", || Request::Pause(false), cx)
-                .icon(IconName::Play),
-            false => self
-                .button("pause", "Pause recording", || Request::Pause(true), cx)
-                .icon(IconName::Pause),
-        }
+    fn resume_button(&self, cx: &mut Context<Self>) -> Button {
+        self.button("resume", "Resume recording", || Request::Resume, cx)
+            .icon(IconName::Play)
+    }
+
+    fn pause_button(&self, anchor: Anchor, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let button = Button::new("pause")
+            .label("Pause recording")
+            .icon(IconName::Pause)
+            .dropdown_caret(true);
+        self.pause_menu(button, anchor, cx)
+    }
+
+    /// Lets the button ask for how long.
+    fn pause_menu(
+        &self,
+        button: Button,
+        anchor: Anchor,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        button
+            .disabled(self.busy)
+            .dropdown_menu_with_anchor(anchor, move |menu, _, _| {
+                PAUSES.into_iter().fold(menu, |menu, (label, minutes)| {
+                    let this = this.clone();
+                    let item = PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.send(Request::Pause(minutes), window, cx)
+                        });
+                    });
+                    menu.when(minutes.is_none(), |menu| menu.separator())
+                        .item(item)
+                })
+            })
     }
 
     fn error(&self, cx: &mut Context<Self>) -> Option<Alert> {
@@ -419,14 +446,14 @@ impl View {
                 );
             (
                 "Choose a password",
-                "It encrypts everything that gets recorded. There is no way to recover it.",
+                "It encrypts everything that gets recorded. There is no way to recover it.".into(),
                 form,
             )
         } else {
-            let (title, text, button) = match (state.unlocked, state.paused) {
-                (false, _) => ("Locked", "Nothing is being recorded.", "Unlock"),
-                (true, true) => ("Sign in", "Recording is paused.", "Sign in"),
-                (true, false) => ("Sign in", "Recording is running.", "Sign in"),
+            let (title, text, button) = match (state.unlocked, state.paused_until) {
+                (false, _) => ("Locked", "Nothing is being recorded.".into(), "Unlock"),
+                (true, Some(until)) => ("Sign in", format!("{}.", pause_text(until)), "Sign in"),
+                (true, None) => ("Sign in", "Recording is running.".into(), "Sign in"),
             };
             let form = form
                 .child(field("Password", None, password, cx))
@@ -455,8 +482,10 @@ impl View {
                         .primary()
                         .loading(self.busy),
                 )
-                .when(state.unlocked, |form| {
-                    form.child(self.pause_button(state, cx))
+                .when(state.unlocked, |form| match state.paused_until {
+                    Some(_) => form.child(self.resume_button(cx)),
+                    // There is not enough space for the menu below it.
+                    None => form.child(self.pause_button(Anchor::BottomLeft, cx)),
                 });
             (title, text, form)
         };
@@ -521,24 +550,23 @@ impl View {
         });
         let (status, color) = match recording(state, details, cx) {
             // The recorder waits while somebody looks at old screenshots.
-            ("Recording", ..) if self.page == Page::History => ("On hold", cx.theme().warning),
+            (status, ..) if status == "Recording" && self.page == Page::History => {
+                ("On hold".into(), cx.theme().warning)
+            }
             (status, _, color) => (status, color),
         };
-        let (id, icon, tooltip, request): (_, _, _, fn() -> Request) = match state.paused {
-            true => ("quick-resume", IconName::Play, "Resume recording", || {
-                Request::Pause(false)
-            }),
-            false => ("quick-pause", IconName::Pause, "Pause recording", || {
-                Request::Pause(true)
-            }),
+        let quick = |id, icon, tooltip| Button::new(id).icon(icon).tooltip(tooltip).small().ghost();
+        let toggle = match state.paused_until {
+            Some(_) => quick("quick-resume", IconName::Play, "Resume recording")
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, window, cx| this.send(Request::Resume, window, cx)))
+                .into_any_element(),
+            None => {
+                let button = quick("quick-pause", IconName::Pause, "Pause recording");
+                self.pause_menu(button, Anchor::BottomLeft, cx)
+                    .into_any_element()
+            }
         };
-        let toggle = Button::new(id)
-            .icon(icon)
-            .tooltip(tooltip)
-            .small()
-            .ghost()
-            .disabled(self.busy)
-            .on_click(cx.listener(move |this, _, window, cx| this.send(request(), window, cx)));
         v_flex()
             .h_full()
             .flex_none()
@@ -597,10 +625,10 @@ impl View {
                     h_flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(
-                            self.pause_button(state, cx)
-                                .when(state.paused, |button| button.primary()),
-                        )
+                        .map(|row| match state.paused_until {
+                            Some(_) => row.child(self.resume_button(cx).primary()),
+                            None => row.child(self.pause_button(Anchor::TopLeft, cx)),
+                        })
                         .child(
                             self.button("lock", "Lock", || Request::Lock, cx)
                                 .icon(IconName::Lock)
@@ -1018,16 +1046,19 @@ fn has_news(state: &State) -> bool {
     matches!(state.update, Available(_) | Installing(_))
 }
 
-fn recording(state: &State, details: &Details, cx: &App) -> (&'static str, IconName, Hsla) {
+fn recording(state: &State, details: &Details, cx: &App) -> (String, IconName, Hsla) {
     let theme = cx.theme();
-    match details.problems.contains_key("recorder") {
-        _ if state.paused => ("Recording is paused", IconName::Pause, theme.warning),
-        true => (
-            "Recording has a problem",
+    match (
+        state.paused_until,
+        details.problems.contains_key("recorder"),
+    ) {
+        (Some(until), _) => (pause_text(until), IconName::Pause, theme.warning),
+        (None, true) => (
+            "Recording has a problem".into(),
             IconName::TriangleAlert,
             theme.danger,
         ),
-        false => ("Recording", IconName::Monitor, theme.success),
+        (None, false) => ("Recording".into(), IconName::Monitor, theme.success),
     }
 }
 

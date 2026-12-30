@@ -93,7 +93,7 @@ async fn record(app: &App) -> Result<()> {
             continue;
         };
         // A pause leaves no trace, not even that there was input.
-        if app.paused.load(Relaxed) {
+        if app.paused_until().is_some() {
             last_input = now();
             last_unwanted = last_input;
             continue;
@@ -122,7 +122,7 @@ async fn record(app: &App) -> Result<()> {
                 Desktop::Gnome => mutter_capture(&bus, &names).await?,
             };
             // That took a moment, so these may show what the pause was meant for.
-            if app.paused.load(Relaxed) {
+            if app.paused_until().is_some() {
                 continue;
             }
             for (name, image) in names.iter().zip(images) {

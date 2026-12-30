@@ -1,8 +1,8 @@
 //! The icon in the system tray. It shows whether something is being recorded and whether agents
 //! have access. KDE has a tray, GNOME needs the AppIndicator extension for it.
 
-use crate::{App, now, show_window, update};
-use ksni::menu::{MenuItem, StandardItem};
+use crate::{App, PAUSES, now, pause_text, show_window, update};
+use ksni::menu::{MenuItem, StandardItem, Submenu};
 use ksni::{Tray, TrayMethods};
 use resvg::{tiny_skia, usvg};
 use std::sync::Arc;
@@ -27,7 +27,8 @@ struct Shown {
 #[derive(Clone, Copy, PartialEq)]
 enum Recording {
     Locked,
-    Paused,
+    /// Until then
+    Paused(i64),
     Problem,
     Running,
 }
@@ -36,8 +37,8 @@ impl Shown {
     fn now(app: &App) -> Self {
         let recording = if app.with_db(|_| Ok(())).is_none() {
             Recording::Locked
-        } else if app.paused.load(Relaxed) {
-            Recording::Paused
+        } else if let Some(until) = app.paused_until() {
+            Recording::Paused(until)
         } else if app.problems.lock().unwrap().contains_key("recorder") {
             Recording::Problem
         } else {
@@ -56,13 +57,13 @@ impl Shown {
 
     fn text(&self) -> String {
         let recording = match self.recording {
-            Recording::Locked => "Locked, nothing is being recorded",
-            Recording::Paused => "Recording is paused",
-            Recording::Problem => "Recording has a problem",
-            Recording::Running => "Recording",
+            Recording::Locked => "Locked, nothing is being recorded".into(),
+            Recording::Paused(until) => pause_text(until),
+            Recording::Problem => "Recording has a problem".into(),
+            Recording::Running => "Recording".to_string(),
         };
         match self.agents {
-            0 => recording.into(),
+            0 => recording,
             minutes => format!("{recording}, agents can read for {minutes} more min"),
         }
     }
@@ -148,10 +149,23 @@ impl Tray for Icon {
         }
         match self.shown.recording {
             Recording::Locked => return menu,
-            Recording::Paused => {
-                menu.push(item("Resume recording".into(), |app, _| app.pause(false)))
+            Recording::Paused(_) => {
+                menu.push(item("Resume recording".into(), |app, _| app.resume()))
             }
-            _ => menu.push(item("Pause recording".into(), |app, _| app.pause(true))),
+            _ => {
+                let pause = |(label, minutes): (&str, _)| {
+                    MenuItem::from(StandardItem {
+                        label: label.into(),
+                        activate: Box::new(move |icon: &mut Self, _| icon.app.pause(minutes)),
+                        ..Default::default()
+                    })
+                };
+                menu.push(MenuItem::from(Submenu {
+                    label: "Pause recording".into(),
+                    submenu: PAUSES.map(pause).into(),
+                    ..Default::default()
+                }))
+            }
         }
         menu.push(item("Stop recording and lock".into(), |app, _| app.lock()));
         menu
@@ -166,7 +180,7 @@ fn draw(size: u32, recording: Recording, agents: bool) -> ksni::Icon {
     let dot =
         r##"<circle cx="100" cy="100" r="26" fill="#f97316" stroke="#fff" stroke-width="6"/>"##;
     let mut svg = LOGO.replace("</svg>", "");
-    if recording == Recording::Paused {
+    if matches!(recording, Recording::Paused(_)) {
         svg += pause;
     }
     if agents {
@@ -205,7 +219,7 @@ fn icon_shows_the_state() {
     };
     let recording = draw(44, Recording::Running, false);
     let locked = draw(44, Recording::Locked, false);
-    let paused = draw(44, Recording::Paused, false);
+    let paused = draw(44, Recording::Paused(i64::MAX), false);
     let agents = draw(44, Recording::Running, true);
     // The frame of the screen
     let [a, r, _, b] = pixel(&recording, 22, 5);

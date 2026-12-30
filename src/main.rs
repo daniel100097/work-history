@@ -18,6 +18,7 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
+use chrono::{DateTime, Local};
 use db::Db;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -25,9 +26,19 @@ use rmcp::transport::streamable_http_server::{
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// For how many minutes the recording can be paused, `None` until somebody resumes it
+pub const PAUSES: [(&str, Option<u32>); 6] = [
+    ("For 5 minutes", Some(5)),
+    ("For 15 minutes", Some(15)),
+    ("For 30 minutes", Some(30)),
+    ("For 1 hour", Some(60)),
+    ("For 4 hours", Some(240)),
+    ("Until I resume it", None),
+];
 
 pub struct App {
     port: u16,
@@ -36,8 +47,9 @@ pub struct App {
     // ponytail: one connection behind one lock, plenty for a single user. Add a read-only
     // connection if searches ever hold up recording.
     db: Mutex<Option<Db>>,
-    /// Nothing is recorded, but the history stays unlocked.
-    paused: AtomicBool,
+    /// Until then nothing is recorded, but the history stays unlocked. Unix time, `i64::MAX` for a
+    /// pause without an end.
+    paused_until: AtomicI64,
     /// Unix time, so that time spent suspended counts too.
     mcp_until: AtomicI64,
     /// The user looks at old screenshots until then. Without this, they would be recorded again
@@ -53,7 +65,7 @@ impl App {
             port,
             data,
             db: Mutex::default(),
-            paused: AtomicBool::default(),
+            paused_until: AtomicI64::default(),
             mcp_until: AtomicI64::default(),
             viewing_until: AtomicI64::default(),
             problems: Mutex::default(),
@@ -90,15 +102,25 @@ impl App {
         let mut db = self.db.lock().unwrap();
         *db = None;
         // Entering the password starts the recording.
-        self.paused.store(false, Relaxed);
+        self.resume();
     }
 
     /// Does nothing while locked.
-    pub fn pause(&self, on: bool) {
+    pub fn pause(&self, minutes: Option<u32>) {
+        let until = minutes.map_or(i64::MAX, |minutes| now() + minutes as i64 * 60);
         self.with_db(|_| {
-            self.paused.store(on, Relaxed);
+            self.paused_until.store(until, Relaxed);
             Ok(())
         });
+    }
+
+    pub fn resume(&self) {
+        self.paused_until.store(0, Relaxed);
+    }
+
+    /// Until when, if there is a pause
+    pub fn paused_until(&self) -> Option<i64> {
+        Some(self.paused_until.load(Relaxed)).filter(|until| *until > now())
     }
 
     /// Shows a problem in the window and log until the same part reports `None`.
@@ -128,6 +150,15 @@ pub fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64
+}
+
+/// What the window and the tray icon say during a pause
+pub fn pause_text(until: i64) -> String {
+    // `i64::MAX` is beyond every calendar.
+    match DateTime::from_timestamp(until, 0) {
+        Some(end) => format!("Paused until {}", end.with_timezone(&Local).format("%H:%M")),
+        None => "Recording is paused".into(),
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -285,4 +316,12 @@ fn same(a: &str, b: &str) -> bool {
             .zip(b.bytes())
             .fold(0, |diff, (a, b)| diff | (a ^ b))
             == 0
+}
+
+#[test]
+fn pause_text_says_when_it_ends() {
+    let end = Local::now().date_naive().and_hms_opt(14, 5, 59).unwrap();
+    let end = end.and_local_timezone(Local).unwrap().timestamp();
+    assert_eq!(pause_text(end), "Paused until 14:05");
+    assert_eq!(pause_text(i64::MAX), "Recording is paused");
 }

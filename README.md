@@ -32,9 +32,9 @@ lock and switch off that access. On GNOME the tray needs the
 [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/), which Ubuntu already has.
 Without it, open Work History from the application menu.
 
-"Pause recording", in the window and in the tray menu, stops the recording until you click "Resume recording", which needs
-no password. The history stays unlocked, so agents keep the access they have. "Lock" also forgets the key and ends the
-access.
+"Pause recording", in the window and in the tray menu, stops the recording for 5, 15 or 30 minutes, 1 hour or 4 hours,
+and then it goes on by itself. Or choose "Until I resume it". "Resume recording" ends every pause and needs no password.
+The history stays unlocked, so agents keep the access they have. "Lock" also forgets the key and ends the access.
 
 Text recognition starts with English. Also included are German, French, Spanish, Italian, Portuguese, Dutch and Polish:
 enter for example `eng+deu` in the settings. For other languages, put their
