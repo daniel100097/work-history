@@ -76,6 +76,12 @@ the same until you change it.
 
 An agent can stay connected all the time: it always sees the tools, but every call is refused while access is off.
 
+Only agents on this computer can connect, until you tick "Let agents on other computers connect" on the same page. The
+server then listens on 0.0.0.0 instead of 127.0.0.1, and the command shows the address of this computer in its network.
+Agents there need the token too, and get in only for the minutes you allow. But the connection is not encrypted: whoever
+can listen in on the network can read the token and the screenshots, so do this only in a network you trust. A firewall
+on this computer has to let TCP port 4774 through.
+
 | Tool | Returns |
 |---|---|
 | `timeline` | when you were active |

@@ -24,11 +24,14 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
 
 /// For how many minutes the recording can be paused, `None` until somebody resumes it
 pub const PAUSES: [(&str, Option<u32>); 6] = [
@@ -40,8 +43,12 @@ pub const PAUSES: [(&str, Option<u32>); 6] = [
     ("Until I resume it", None),
 ];
 
+/// Asks the server for agents to listen where `App::is_exposed` now says, and to tell how that went.
+type Move = oneshot::Sender<Result<()>>;
+
 pub struct App {
     port: u16,
+    moves: mpsc::Sender<Move>,
     /// Directory with everything that is stored
     data: PathBuf,
     // ponytail: one connection behind one lock, plenty for a single user. Add a read-only
@@ -60,9 +67,10 @@ pub struct App {
 }
 
 impl App {
-    fn new(port: u16, data: PathBuf) -> Self {
+    fn new(port: u16, data: PathBuf, moves: mpsc::Sender<Move>) -> Self {
         App {
             port,
+            moves,
             data,
             db: Mutex::default(),
             paused_until: AtomicI64::default(),
@@ -94,6 +102,31 @@ impl App {
 
     pub fn mcp_off(&self) {
         self.mcp_until.store(0, Relaxed);
+    }
+
+    /// This has to be readable before the password is entered, so it is not one of the settings.
+    fn exposed(&self) -> PathBuf {
+        self.data.join("expose-agents")
+    }
+
+    /// Whether agents on other computers can connect
+    pub fn is_exposed(&self) -> bool {
+        self.exposed().exists()
+    }
+
+    /// Not for async code, because it waits for the server.
+    pub fn expose(&self, on: bool) -> Result<()> {
+        if on == self.is_exposed() {
+            return Ok(());
+        }
+        if on {
+            std::fs::write(self.exposed(), "")?;
+        } else {
+            std::fs::remove_file(self.exposed())?;
+        }
+        let (reply, moved) = oneshot::channel();
+        self.moves.blocking_send(reply)?;
+        moved.blocking_recv()?
     }
 
     /// Forgets the key, which also stops the recording.
@@ -220,14 +253,11 @@ async fn run() -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(&data)?;
-    let app = Arc::new(App::new(port, data));
+    let (sender, moves) = mpsc::channel(1);
+    let app = Arc::new(App::new(port, data, sender));
 
     // Also makes sure that there is only one recorder.
-    let agents = tokio::net::TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| {
-            format!("Cannot listen on port {port}, set WORK_HISTORY_PORT to use another")
-        })?;
+    let agents = listen(&app).await?;
     let windows = control::listen()?;
 
     let (runtime, a) = (tokio::runtime::Handle::current(), app.clone());
@@ -242,12 +272,47 @@ async fn run() -> Result<()> {
 
     // Every start is locked, and nothing is recorded until the password is entered.
     show_window(None);
-    Ok(axum::serve(agents, router(app)).await?)
+    serve_agents(app, agents, moves).await
 }
 
 // ---- HTTP, only for agents ----
 
 type Refusal = (StatusCode, &'static str);
+
+async fn listen(app: &App) -> Result<TcpListener> {
+    let address = match app.is_exposed() {
+        true => Ipv4Addr::UNSPECIFIED,
+        false => Ipv4Addr::LOCALHOST,
+    };
+    let port = app.port;
+    TcpListener::bind((address, port)).await.with_context(|| {
+        format!("Cannot listen on port {port}, set WORK_HISTORY_PORT to use another")
+    })
+}
+
+async fn serve_agents(
+    app: Arc<App>,
+    mut listener: TcpListener,
+    mut moves: mpsc::Receiver<Move>,
+) -> Result<()> {
+    loop {
+        let reply = tokio::select! {
+            ended = axum::serve(listener, router(app.clone())).into_future() => return Ok(ended?),
+            Some(reply) = moves.recv() => reply,
+        };
+        // The server is dropped by now. That frees the port, and ends every connection after the
+        // request that is running on it.
+        let (moved, result) = match listen(&app).await {
+            Ok(moved) => (moved, Ok(())),
+            Err(e) => {
+                let _ = std::fs::remove_file(app.exposed());
+                (listen(&app).await?, Err(e))
+            }
+        };
+        listener = moved;
+        let _ = reply.send(result);
+    }
+}
 
 fn router(app: Arc<App>) -> Router {
     let mcp_app = app.clone();
@@ -256,16 +321,19 @@ fn router(app: Arc<App>) -> Router {
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
-            .with_json_response(true),
+            .with_json_response(true)
+            .disable_allowed_hosts(), // `no_websites` checks that
     );
     Router::new()
         .route_service("/mcp", mcp)
         .route_layer(from_fn_with_state(app.clone(), require_token))
-        .layer(from_fn_with_state(app, local_only))
+        .layer(from_fn_with_state(app, no_websites))
 }
 
-/// Keeps websites out: `Host` stops DNS rebinding, `Origin` stops cross-site requests.
-async fn local_only(
+/// Keeps websites out: `Host` stops DNS rebinding, `Origin` stops cross-site requests. Agents on
+/// other computers may know this one by any name. Then `Origin` has to do, which browsers send with
+/// every POST, and nothing else is answered.
+async fn no_websites(
     State(app): State<Arc<App>>,
     req: Request,
     next: Next,
@@ -277,13 +345,13 @@ async fn local_only(
                 .is_some_and(|h| h == "127.0.0.1:" || h == "localhost:")
         };
         let value = |name| req.headers().get(name).map(|v| v.to_str().unwrap_or("?"));
-        value(header::HOST).is_some_and(ours)
+        (app.is_exposed() || value(header::HOST).is_some_and(ours))
             && value(header::ORIGIN).is_none_or(|o| o.strip_prefix("http://").is_some_and(ours))
     };
     if allowed {
         Ok(next.run(req).await)
     } else {
-        Err((StatusCode::FORBIDDEN, "Only reachable from this computer"))
+        Err((StatusCode::FORBIDDEN, "Wrong Host or Origin header"))
     }
 }
 
@@ -324,4 +392,61 @@ fn pause_text_says_when_it_ends() {
     let end = end.and_local_timezone(Local).unwrap().timestamp();
     assert_eq!(pause_text(end), "Paused until 14:05");
     assert_eq!(pause_text(i64::MAX), "Recording is paused");
+}
+
+#[tokio::test]
+async fn other_computers_only_when_exposed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let data = std::env::temp_dir().join(format!("work-history-test-{}", random_hex()));
+    std::fs::create_dir(&data).unwrap();
+    let any = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = any.local_addr().unwrap().port();
+    drop(any);
+    let (sender, moves) = mpsc::channel(1);
+    let app = Arc::new(App::new(port, data.clone(), sender));
+    let agents = listen(&app).await.unwrap();
+    tokio::spawn(serve_agents(app.clone(), agents, moves));
+
+    // 127.0.0.2 also leads here, but a server on 127.0.0.1 does not hear it, just like the address
+    // in the network.
+    let ask = async |to: &str, headers: &str| {
+        let mut stream = tokio::net::TcpStream::connect((to, port)).await.ok()?;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\n{headers}\r\nConnection: close\r\nContent-Type: application/json\r\n\
+             Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        Some(reply[9..12].parse::<u16>().unwrap())
+    };
+    let expose = async |on| {
+        let app = app.clone();
+        tokio::task::spawn_blocking(move || app.expose(on))
+            .await
+            .unwrap()
+    };
+    let local = format!("Host: localhost:{port}\r\nAuthorization: Bearer x");
+    let named = "Host: desktop.lan\r\nAuthorization: Bearer x";
+    let website = format!("{named}\r\nOrigin: http://desktop.lan:{port}");
+
+    for _ in 0..2 {
+        assert_eq!(ask("127.0.0.1", &local).await, Some(200));
+        assert_eq!(ask("127.0.0.1", named).await, Some(403));
+        assert_eq!(ask("127.0.0.2", named).await, None);
+        expose(true).await.unwrap();
+        assert_eq!(ask("127.0.0.1", &local).await, Some(200));
+        assert_eq!(ask("127.0.0.2", named).await, Some(200));
+        assert_eq!(ask("127.0.0.2", "Host: desktop.lan").await, Some(401));
+        assert_eq!(ask("127.0.0.2", &website).await, Some(403));
+        expose(false).await.unwrap();
+    }
+
+    // Somebody else has the port in the network: it stays as it was.
+    let _other = TcpListener::bind(("127.0.0.2", port)).await.unwrap();
+    assert!(expose(true).await.is_err() && !app.is_exposed());
+    assert_eq!(ask("127.0.0.1", &local).await, Some(200));
+    std::fs::remove_dir_all(data).unwrap();
 }

@@ -809,6 +809,27 @@ impl View {
                     )
                     .child(Clipboard::new("copy").tooltip("Copy").value(command)),
             )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(
+                        Checkbox::new("expose")
+                            .label("Let agents on other computers connect (0.0.0.0)")
+                            .checked(details.exposed)
+                            .disabled(self.busy)
+                            .on_change(cx.listener(|this, on: &bool, window, cx| {
+                                this.send(Request::Expose(*on), window, cx)
+                            })),
+                    )
+                    .child(
+                        dim(
+                            "They also need the token, and access as above. The connection is not \
+                             encrypted, so do this only in a network you trust.",
+                            cx,
+                        )
+                        .text_xs(),
+                    ),
+            )
             .child(field(
                 "Token",
                 Some("Agents that use the old token lose access when you save another one."),

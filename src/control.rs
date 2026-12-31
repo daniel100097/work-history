@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::Shutdown;
+use std::net::{Ipv4Addr, Shutdown, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -37,6 +37,8 @@ pub enum Request {
     },
     SaveSettings(Settings),
     McpOff,
+    /// Whether agents on other computers can connect
+    Expose(bool),
     /// For this many minutes, or until `Resume`
     Pause(Option<u32>),
     Resume,
@@ -88,6 +90,7 @@ pub struct Details {
     pub free_bytes: Option<u64>,
     pub mcp_seconds_left: i64,
     pub mcp_url: String,
+    pub exposed: bool,
     pub problems: BTreeMap<String, String>,
 }
 
@@ -206,6 +209,10 @@ fn handle(app: &Arc<App>, request: Request, signed_in_until: &mut i64) -> Result
             app.with_db(|db| db.save_settings(&settings))
                 .context("Locked")??;
         }
+        Request::Expose(on) => {
+            ensure!(*signed_in_until > now(), "Please enter the password");
+            app.expose(on)?;
+        }
         // Taking access away needs no password.
         Request::McpOff => app.mcp_off(),
         // Neither does this, resuming only continues what the password has started.
@@ -254,15 +261,26 @@ fn free_bytes(app: &App) -> Option<u64> {
     Some(disk.f_bavail * disk.f_frsize)
 }
 
+/// Of this computer in its network. Connecting a UDP socket only picks a route, it sends nothing.
+fn lan_address() -> Option<String> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
+
 fn state(app: &App, signed_in: bool) -> Result<State> {
     let details = signed_in.then(|| {
+        let exposed = app.is_exposed();
+        let address = exposed.then(lan_address).flatten();
+        let address = address.unwrap_or("127.0.0.1".into());
         app.with_db(|db| {
             Ok(Details {
                 settings: db.settings()?,
                 stats: db.stats()?,
                 free_bytes: free_bytes(app),
                 mcp_seconds_left: (app.mcp_until.load(Relaxed) - now()).max(0),
-                mcp_url: format!("http://127.0.0.1:{}/mcp", app.port),
+                mcp_url: format!("http://{address}:{}/mcp", app.port),
+                exposed,
                 problems: app.problems.lock().unwrap().clone(),
             })
         })
@@ -319,7 +337,11 @@ impl Client {
 fn password_counts_for_one_window_only() {
     let data = std::env::temp_dir().join(format!("work-history-test-{}", crate::random_hex()));
     std::fs::create_dir(&data).unwrap();
-    let app = Arc::new(App::new(4774, data.clone()));
+    let app = Arc::new(App::new(
+        4774,
+        data.clone(),
+        tokio::sync::mpsc::channel(1).0,
+    ));
     update::set_automatic(&app, false).unwrap(); // no network in tests
     let window = || {
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -360,6 +382,7 @@ fn password_counts_for_one_window_only() {
             day: None,
         },
         Request::Compact,
+        Request::Expose(true),
     ] {
         assert!(second.call(&request).unwrap().is_err());
     }
